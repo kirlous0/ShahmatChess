@@ -143,9 +143,9 @@ enum class BotPersonality(
 
 @Serializable
 enum class RatingConfidenceBadge(val labelEn: String, val labelAr: String) {
-    VERIFIED_BENCHMARK("Verified Rating", "تصنيف موثق اختباريًا"),
-    ESTIMATED_CALIBRATED("Estimated Rating", "قوة مقدّرة بمعايرة المحرك"),
-    TARGET_STRENGTH("Target Strength", "مستوى مستهدف")
+    VERIFIED_BENCHMARK("Local Self-Play Calibrated", "معاير محليًا (اختبار محرك ذاتي)"),
+    ESTIMATED_CALIBRATED("Local Estimated Strength", "قوة محلية مقدّرة (غير رسمية)"),
+    TARGET_STRENGTH("Target Bot Level", "مستوى مستهدف للمحرك")
 }
 
 @Serializable

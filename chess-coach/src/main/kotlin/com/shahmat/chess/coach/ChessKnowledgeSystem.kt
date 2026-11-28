@@ -10,7 +10,10 @@ import kotlinx.serialization.Serializable
 import kotlin.math.abs
 
 /**
- * All 17 Grandmaster Tactical, Strategic & Endgame Concepts required in Section 4B.
+ * 19 Grandmaster Tactical, Strategic & Endgame Concepts (Part 11):
+ * Covers pins, forks, discovered attacks, skewers, deflections, overloaded pieces,
+ * weak squares, king safety, passed pawns, endgame technique, tactical opportunities,
+ * and positional structures.
  */
 @Serializable
 enum class ChessConcept(
@@ -49,6 +52,11 @@ enum class ChessConcept(
         "Forcing a key defending piece away from a critical square or piece it protects.",
         "إجبار القطعة المدافعة الأساسية على ترك المربع الحيوي الذي تحميه."
     ),
+    OVERLOADED_PIECE(
+        "Overloaded Piece", "القطعة المثقلة بالمهام",
+        "A single defender is tasked with protecting two attacked targets at once and cannot hold both.",
+        "قطعة مدافعة وحيدة تتحمل عبء حماية هدفين مهددين معًا، فلا تستطيع إنقاذهما في آنٍ واحد."
+    ),
     ATTRACTION(
         "Attraction", "الاستدراج",
         "Luring the enemy King or a valuable piece onto an exposed tactical square.",
@@ -79,10 +87,15 @@ enum class ChessConcept(
         "Files with no pawns where Rooks and Queens penetrate into the 7th and 8th ranks.",
         "أعمدة خالية من البيادق تمنح الرخاخ والوزير طريق التغلغل للصف السابع والثامن."
     ),
+    PASSED_PAWN(
+        "Passed Pawn", "البيدق السالك",
+        "A pawn with no opposing pawns ahead on its file or adjacent files—a potent promotion threat.",
+        "بيدق لا يعترض طريقه أي بيدق معادٍ في عموده أو الأعمدة المجاورة ويمثل مشروع ترقية خطير."
+    ),
     PAWN_STRUCTURE(
         "Pawn Structure", "هيكل البيادق",
-        "Long-term strengths and weaknesses: passed, isolated, doubled, and backward pawns.",
-        "نقاط القوة والضعف طويلة الأمد كالبيدق السالك أو المعزول أو المزدوج."
+        "Long-term strengths and weaknesses: isolated, doubled, backward, and connected pawns.",
+        "نقاط القوة والضعف طويلة الأمد كالبيدق المعزول أو المزدوج أو المتأخر."
     ),
     KING_SAFETY(
         "King Safety", "أمان الملك",
@@ -99,24 +112,30 @@ enum class ChessConcept(
         "Any legal move available weakens the position—wishing one could pass the turn.",
         "موقف تكون فيه أي نقلة قانونية متاحة ضارة بصاحب الدور وتؤدي لخسارة موقعه."
     ),
-    ENDGAME_PRINCIPLES(
-        "Endgame Principles", "مبادئ النهايات",
+    ENDGAME_TECHNIQUE(
+        "Endgame Technique", "تقنيات النهايات",
         "Centralize the King, push passed pawns, and place Rooks behind passed pawns.",
         "تفعيل الملك نحو المركز، دفع البيادق السالكة، ووضع الرخ خلف البيدق السالك."
-    )
+    );
+
+    companion object {
+        val ENDGAME_PRINCIPLES: ChessConcept get() = ENDGAME_TECHNIQUE
+    }
 }
 
 data class BoardConceptInsights(
     val detectedConcepts: List<ChessConcept>,
     val hangingFriendlySquares: List<Square>,
     val hangingEnemySquares: List<Square>,
+    val overloadedEnemySquares: List<Square> = emptyList(),
+    val passedPawnSquares: List<Square> = emptyList(),
     val featureVector24: FloatArray
 )
 
 /**
  * Deterministic Geometric & Structural Chess Knowledge Analyzer.
  * Inspects exact board state before/after a move to extract verified concepts and build
- * the 24-dimensional feature vector for the native Q8 Neural Coach Concept MLP.
+ * the 24-dimensional feature vector for the domain-calibrated heuristic scorer.
  */
 object ChessKnowledgeSystem {
 
@@ -132,7 +151,6 @@ object ChessKnowledgeSystem {
         val opp = mover.opposite
         val concepts = LinkedHashSet<ChessConcept>()
 
-        // 1. Hanging pieces on boardAfter
         val hangingFriendly = mutableListOf<Square>()
         val hangingEnemy = mutableListOf<Square>()
         var nonPawnPieces = 0
@@ -154,7 +172,6 @@ object ChessKnowledgeSystem {
 
         if (move != null) {
             val movedPiece = boardAfter.pieceAt(move.to)
-            // 2. Check Double Check & Discovered Attack
             if (boardAfter.isInCheck(opp)) {
                 val oppKing = boardAfter.findKing(opp)
                 if (oppKing != null) {
@@ -168,7 +185,6 @@ object ChessKnowledgeSystem {
                 }
             }
 
-            // 3. Fork detection: moved piece attacks >= 2 enemy pieces worth >= 320cp (or King + piece)
             if (movedPiece != null) {
                 val attackedHighTargets = findSquaresAttackedFrom(boardAfter, move.to, mover).count { sq ->
                     val target = boardAfter.pieceAt(sq)
@@ -180,17 +196,14 @@ object ChessKnowledgeSystem {
                 }
             }
 
-            // 4. Pin & Skewer detection along rays from move.to or mover's sliding pieces
             val (hasPin, hasSkewer) = detectPinOrSkewer(boardAfter, mover)
             if (hasPin) concepts.add(ChessConcept.PIN)
             if (hasSkewer) concepts.add(ChessConcept.SKEWER)
 
-            // 5. Zwischenzug (giving an intermediate check instead of obvious recapture)
             if (boardAfter.isInCheck(opp) && boardBefore.pieceAt(move.to) == null && wpLoss < 0.03) {
                 if (hangingEnemy.isNotEmpty()) concepts.add(ChessConcept.ZWISCHENZUG)
             }
 
-            // 6. Sacrifice / Attraction / Deflection
             val capBefore = boardBefore.pieceAt(move.to)
             if (movedPiece != null && movedPiece.type.materialCp >= 320 &&
                 boardAfter.isSquareAttacked(move.to, opp) &&
@@ -202,12 +215,16 @@ object ChessKnowledgeSystem {
             }
         }
 
-        // 7. Back Rank Mate weakness
+        // Overloaded defender detection (single enemy piece solely guarding >= 2 attacked enemy targets)
+        val overloadedEnemy = detectOverloadedDefenders(boardAfter, opp)
+        if (overloadedEnemy.isNotEmpty()) {
+            concepts.add(ChessConcept.OVERLOADED_PIECE)
+        }
+
         if (hasBackRankWeakness(boardAfter, opp) || hasBackRankWeakness(boardAfter, mover)) {
             concepts.add(ChessConcept.BACK_RANK_MATE)
         }
 
-        // 8. King Safety (uncastled king in middlegame or exposed king)
         val moverKing = boardAfter.findKing(mover)
         if (!isEndgame && moverKing != null) {
             val uncastledCenter = moverKing.file in 3..4 && boardAfter.fullMoveNumber >= 9
@@ -216,27 +233,26 @@ object ChessKnowledgeSystem {
             }
         }
 
-        // 9. Open Files (Rook or Queen on a file with zero pawns)
         if (hasPieceOnOpenFile(boardAfter, mover)) {
             concepts.add(ChessConcept.OPEN_FILES)
         }
 
-        // 10. Outpost & Weak Squares
         if (hasKnightOutpost(boardAfter, mover)) {
             concepts.add(ChessConcept.OUTPOSTS)
             concepts.add(ChessConcept.WEAK_SQUARES)
         }
 
-        // 11. Pawn Structure (passed or isolated pawns)
-        val passedCount = countPassedPawns(boardAfter, mover)
+        val passedSquares = findPassedPawnSquares(boardAfter, mover)
         val isolatedCount = countIsolatedPawns(boardAfter, mover)
-        if (passedCount > 0 || isolatedCount >= 2) {
+        if (passedSquares.isNotEmpty()) {
+            concepts.add(ChessConcept.PASSED_PAWN)
+        }
+        if (isolatedCount >= 2) {
             concepts.add(ChessConcept.PAWN_STRUCTURE)
         }
 
-        // 12. Endgame Principles, Opposition & Zugzwang
         if (isEndgame) {
-            concepts.add(ChessConcept.ENDGAME_PRINCIPLES)
+            concepts.add(ChessConcept.ENDGAME_TECHNIQUE)
             val wK = boardAfter.findKing(PieceColor.WHITE)
             val bK = boardAfter.findKing(PieceColor.BLACK)
             if (wK != null && bK != null) {
@@ -252,10 +268,9 @@ object ChessKnowledgeSystem {
         }
 
         if (concepts.isEmpty()) {
-            concepts.add(if (isEndgame) ChessConcept.ENDGAME_PRINCIPLES else ChessConcept.PAWN_STRUCTURE)
+            concepts.add(if (isEndgame) ChessConcept.ENDGAME_TECHNIQUE else ChessConcept.PAWN_STRUCTURE)
         }
 
-        // Build 24-element normalized feature vector for Native Q8 Neural Concept MLP
         val fv = FloatArray(24)
         fv[0] = (evalBeforePawns / 5.0).coerceIn(-1.0, 1.0).toFloat()
         fv[1] = (evalAfterPawns / 5.0).coerceIn(-1.0, 1.0).toFloat()
@@ -268,7 +283,7 @@ object ChessKnowledgeSystem {
         fv[8] = (hangingFriendly.size / 2f).coerceAtMost(1f)
         fv[9] = (hangingEnemy.size / 2f).coerceAtMost(1f)
         fv[10] = if (ChessConcept.FORK in concepts) 1f else 0f
-        fv[11] = if (ChessConcept.PIN in concepts || ChessConcept.SKEWER in concepts) 1f else 0f
+        fv[11] = if (ChessConcept.PIN in concepts || ChessConcept.SKEWER in concepts || ChessConcept.OVERLOADED_PIECE in concepts) 1f else 0f
         fv[12] = if (ChessConcept.DISCOVERED_ATTACK in concepts || ChessConcept.DOUBLE_CHECK in concepts) 1f else 0f
         fv[13] = if (ChessConcept.BACK_RANK_MATE in concepts) 1f else 0f
         fv[14] = if (ChessConcept.KING_SAFETY in concepts) 1f else 0f
@@ -277,7 +292,7 @@ object ChessKnowledgeSystem {
         fv[17] = if (ChessConcept.OPEN_FILES in concepts) 1f else 0f
         fv[18] = if (ChessConcept.OUTPOSTS in concepts) 1f else 0f
         fv[19] = (isolatedCount / 3f).coerceAtMost(1f)
-        fv[20] = (passedCount / 2f).coerceAtMost(1f)
+        fv[20] = (passedSquares.size / 2f).coerceAtMost(1f)
         fv[21] = if (isEndgame) 1f else 0f
         fv[22] = if (ChessConcept.OPPOSITION in concepts || ChessConcept.ZUGZWANG in concepts) 1f else 0f
         fv[23] = if (boardBefore.generateLegalMoves().size == 1) 1f else 0f
@@ -286,8 +301,36 @@ object ChessKnowledgeSystem {
             detectedConcepts = concepts.toList(),
             hangingFriendlySquares = hangingFriendly,
             hangingEnemySquares = hangingEnemy,
+            overloadedEnemySquares = overloadedEnemy,
+            passedPawnSquares = passedSquares,
             featureVector24 = fv
         )
+    }
+
+    private fun detectOverloadedDefenders(board: ChessBoard, defenderColor: PieceColor): List<Square> {
+        val attackerColor = defenderColor.opposite
+        // Map each defender square -> how many attacked friendly pieces (>=320cp) rely on it as their SOLE defender
+        val soleDefenseLoad = HashMap<Square, Int>()
+        for (i in 0..63) {
+            val targetSq = Square(i)
+            val targetPiece = board.pieceAt(targetSq) ?: continue
+            if (targetPiece.color != defenderColor || targetPiece.type == PieceType.KING || targetPiece.type.materialCp < 320) continue
+            if (!board.isSquareAttacked(targetSq, attackerColor)) continue
+
+            val defenders = mutableListOf<Square>()
+            for (dIdx in 0..63) {
+                val dSq = Square(dIdx)
+                val dPiece = board.pieceAt(dSq) ?: continue
+                if (dPiece.color == defenderColor && targetSq in findSquaresAttackedFrom(board, dSq, defenderColor)) {
+                    defenders.add(dSq)
+                }
+            }
+            if (defenders.size == 1) {
+                val onlyDef = defenders.first()
+                soleDefenseLoad[onlyDef] = (soleDefenseLoad[onlyDef] ?: 0) + 1
+            }
+        }
+        return soleDefenseLoad.filterValues { it >= 2 }.keys.sortedBy { it.index }
     }
 
     private fun findSquaresAttackedFrom(board: ChessBoard, from: Square, color: PieceColor): List<Square> {
@@ -358,7 +401,6 @@ object ChessKnowledgeSystem {
     private fun detectPinOrSkewer(board: ChessBoard, attacker: PieceColor): Pair<Boolean, Boolean> {
         var foundPin = false
         var foundSkewer = false
-        val defender = attacker.opposite
         for (i in 0..63) {
             val sq = Square(i)
             val p = board.pieceAt(sq) ?: continue
@@ -436,12 +478,10 @@ object ChessKnowledgeSystem {
             for (r in outpostRanks) {
                 val p = board.pieceAt(f, r)
                 if (p?.color == color && p.type == PieceType.KNIGHT) {
-                    val enemyPawnCanAttack = (r..(if (color == PieceColor.WHITE) 6 else r)).let {
-                        val checkRanks = if (color == PieceColor.WHITE) (r + 1)..6 else 1 until r
-                        checkRanks.any { er ->
-                            (f - 1 >= 0 && board.pieceAt(f - 1, er) == Piece(color.opposite, PieceType.PAWN)) ||
-                                (f + 1 <= 7 && board.pieceAt(f + 1, er) == Piece(color.opposite, PieceType.PAWN))
-                        }
+                    val checkRanks = if (color == PieceColor.WHITE) (r + 1)..6 else 1 until r
+                    val enemyPawnCanAttack = checkRanks.any { er ->
+                        (f - 1 >= 0 && board.pieceAt(f - 1, er) == Piece(color.opposite, PieceType.PAWN)) ||
+                            (f + 1 <= 7 && board.pieceAt(f + 1, er) == Piece(color.opposite, PieceType.PAWN))
                     }
                     if (!enemyPawnCanAttack) return true
                 }
@@ -450,8 +490,8 @@ object ChessKnowledgeSystem {
         return false
     }
 
-    private fun countPassedPawns(board: ChessBoard, color: PieceColor): Int {
-        var passed = 0
+    private fun findPassedPawnSquares(board: ChessBoard, color: PieceColor): List<Square> {
+        val passed = mutableListOf<Square>()
         for (f in 0..7) {
             for (r in 1..6) {
                 if (board.pieceAt(f, r) == Piece(color, PieceType.PAWN)) {
@@ -462,7 +502,7 @@ object ChessKnowledgeSystem {
                             ef in 0..7 && board.pieceAt(ef, er) == Piece(color.opposite, PieceType.PAWN)
                         }
                     }
-                    if (!blocked) passed++
+                    if (!blocked) passed.add(Square.of(f, r))
                 }
             }
         }

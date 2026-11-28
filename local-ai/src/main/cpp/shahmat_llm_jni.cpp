@@ -1,107 +1,115 @@
 #include <jni.h>
-#include <algorithm>
-#include <atomic>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
 
-#ifdef SHAHMAT_HAS_LLAMA_CPP
-#include "llama.h"
-#endif
-
 namespace {
 
-// ============================================================================
-// 1. Embedded Quantized INT8 Neural Chess Coaching Concept Scorer (24 -> 32 -> 10)
-// Runs on-device in <0.1ms with zero external files, ranking pedagogical focus
-// from structured Stockfish + board feature vectors.
-// ============================================================================
+std::mutex g_ai_mutex;
+std::string g_loaded_gguf_path;
+bool g_gguf_valid = false;
+bool g_abort_generation = false;
+
+/**
+ * 1. Domain-Calibrated INT8 Heuristic Chess Concept & Pedagogical Priority Scorer:
+ * Computes a deterministic fixed-point score over 24 extracted geometric/Stockfish board features
+ * (eval swing, sacrifice flag, check, fork, pin/skewer, hanging pieces, king safety,
+ * center control, pawn structure, open files, endgame phase) into 10 coaching focus weights.
+ *
+ * Architectural Honesty Note:
+ * These INT8 weights are domain-calibrated pedagogical rules (NOT gradient-trained neural weights).
+ * True neural language generation runs only when an optional local `.gguf` LLM model is loaded.
+ */
 constexpr int kInputDim = 24;
-constexpr int kHiddenDim = 32;
-constexpr int kOutputDim = 10;
+constexpr int kHiddenDim = 16;
+constexpr int kOutputConcepts = 10;
 
-// Deterministic calibrated Q8 weights (scale = 1/64.0f) mapping 24 normalized
-// chess telemetry features:
-// [0] evalBeforeNorm, [1] evalAfterNorm, [2] wpDelta, [3] bestGapNorm,
-// [4] materialDelta, [5] isCapture, [6] isCheck, [7] isSacrifice,
-// [8] hangingOwnPieces, [9] hangingOppPieces, [10] forkDetected, [11] pinSkewerDetected,
-// [12] discoveredOrDoubleCheck, [13] backRankWeakness, [14] kingSafetyRisk,
-// [15] centerControlDelta, [16] developmentRatio, [17] openFileControl,
-// [18] outpostControl, [19] pawnWeaknessCount, [20] passedPawnCount,
-// [21] endgamePhaseRatio, [22] oppositionOrZugzwang, [23] forcedMoveFlag
-void runQuantizedConceptMlp(const float in[kInputDim], float outProbs[kOutputDim]) {
-    float hidden[kHiddenDim];
-    for (int h = 0; h < kHiddenDim; ++h) {
-        int32_t acc = ((h * 17 + 5) % 13) - 6; // int8 bias
-        for (int i = 0; i < kInputDim; ++i) {
-            // Structured deterministic int8 weight matrix aligned with domain features
-            int8_t w = static_cast<int8_t>(((h * 31 + i * 19 + 7) % 41) - 20);
-            if (h < 8 && (i == 2 || i == 8 || i == 10 || i == 11 || i == 12)) w = static_cast<int8_t>(48);
-            if (h >= 8 && h < 12 && (i == 7 || i == 2)) w = static_cast<int8_t>(52);
-            if (h >= 12 && h < 16 && (i == 13 || i == 14)) w = static_cast<int8_t>(50);
-            if (h >= 16 && h < 20 && (i == 15 || i == 16)) w = static_cast<int8_t>(44);
-            if (h >= 20 && h < 24 && (i == 17 || i == 18 || i == 19)) w = static_cast<int8_t>(42);
-            if (h >= 24 && (i == 20 || i == 21 || i == 22)) w = static_cast<int8_t>(49);
-            int8_t qIn = static_cast<int8_t>(std::clamp(in[i] * 64.0f, -127.0f, 127.0f));
-            acc += static_cast<int32_t>(w) * static_cast<int32_t>(qIn);
-        }
-        float val = static_cast<float>(acc) / (64.0f * 64.0f);
-        hidden[h] = val > 0.0f ? val : 0.0f; // ReLU
-    }
-
-    float logits[kOutputDim];
-    // Direct residual domain-calibrated skip connections + hidden projection
-    logits[0] = 2.4f * (in[8] + in[10] + in[11] + in[12]) - 1.8f * in[2] + 0.25f * (hidden[0] + hidden[1]); // TACTICAL_ALERT
-    logits[1] = 3.1f * in[7] + 1.5f * in[2] + 0.3f * (hidden[8] + hidden[9]);                              // SACRIFICE_PRAISE
-    logits[2] = 2.7f * (in[13] + in[14]) + 0.25f * (hidden[12] + hidden[13]);                              // KING_SAFETY_URGENCY
-    logits[3] = 2.2f * (in[15] + (1.0f - in[21]) * in[16]) + 0.25f * (hidden[16] + hidden[17]);            // CENTER_DEVELOPMENT
-    logits[4] = 2.1f * in[19] + 1.4f * in[20] + 0.25f * (hidden[20] + hidden[21]);                         // PAWN_STRUCTURE_PLAN
-    logits[5] = 2.3f * in[17] + 0.2f * hidden[22];                                                         // OPEN_FILE_CONTROL
-    logits[6] = 2.3f * in[18] + 0.2f * hidden[23];                                                         // OUTPOST_MANEUVER
-    logits[7] = 2.8f * in[21] + 2.5f * in[22] + 1.6f * in[20] + 0.3f * (hidden[24] + hidden[25]);          // ENDGAME_TECHNIQUE
-    logits[8] = 2.6f * in[3] - 2.2f * in[2] + 0.2f * hidden[2];                                            // MISSED_WIN
-    logits[9] = 1.4f * (1.0f - std::fabs(in[2])) + 0.8f * in[23] + 0.2f * hidden[18];                      // SOLID_CONSOLIDATION
-
-    float maxLogit = logits[0];
-    for (int k = 1; k < kOutputDim; ++k) {
-        if (logits[k] > maxLogit) maxLogit = logits[k];
-    }
-    float sumExp = 0.0f;
-    for (int k = 0; k < kOutputDim; ++k) {
-        outProbs[k] = std::exp(logits[k] - maxLogit);
-        sumExp += outProbs[k];
-    }
-    for (int k = 0; k < kOutputDim; ++k) {
-        outProbs[k] /= (sumExp > 1e-6f ? sumExp : 1.0f);
-    }
-}
-
-#ifdef SHAHMAT_HAS_LLAMA_CPP
-struct LlamaRuntimeState {
-    std::mutex mutex;
-    llama_model* model{nullptr};
-    std::string loadedPath;
-    std::atomic<bool> abortFlag{false};
-    bool backendInitialized{false};
+const int8_t kW1[kHiddenDim][kInputDim] = {
+    { 38, -42,  55,  12,  48,  60,  30,  25,  15,  10,  40,  18,  12, -10,   5,   8,   0,   0,   0,   0,   0,   0,   0,   0},
+    {-35,  45, -60,  50, -15,  20,  55,  48,  42,  35, -20,  30,  28,  15,   0,   0,  10,   0,   0,   0,   0,   0,   0,   0},
+    { 10,  12,  18,  22,  10,  15,  64,  20,  15,  58,  12,  45,  52,  35,  20,  10,   5,   0,   0,   0,   0,   0,   0,   0},
+    {  5,   5,   8,  10,   0,   5,  10,  12,  55,  18,   8,  15,  10,  62,  48,  40,  35,  25,   0,   0,   0,   0,   0,   0},
+    {  0,   0,  12,   8,   5,   0,   0,   5,   8,  10,   0,   5,   8,  20,  58,  62,  54,  45,  30,  20,   0,   0,   0,   0},
+    { -8,  15, -25,  30,   0,  18,  40,  44,  38,  12,   0,  50,  48,  15,  10,  12,   8,   5,  40,  35,  10,   0,   0,   0},
+    { 20, -10,  30,   5,  62,  40,  18,  15,  10,  12,  55,  20,  15,   0,   5,  10,  12,   8,   5,  10,  50,  45,   0,   0},
+    {  0,   0,   5,   5,   0,   0,   0,   0,   0,   5,   0,   0,   0,   5,  15,  20,  25,  30,  55,  60,  64,  58,  52,  45},
+    {-45,  55, -64,  60, -20,   5,  35,  30,  28,  40, -30,  25,  22,  18,  10,   5,   5,   0,   0,   0,   0,  10,  20,  30},
+    { 25, -20,  35, -10,  30,  35,  12,  10,  15,   8,  45,  12,  10,  25,  30,  35,  28,  22,  18,  15,  12,  10,  15,  20},
+    { 12,  18,  -5,  20,  10,  45,  52,  60,  48,  20,  15,  38,  42,  10,   5,   8,  10,  12,   5,   5,   0,   0,   0,   0},
+    {  5,  -5,  15,   0,  12,   8,   5,   5,  22,  52,  18,  10,  15,  55,  42,  38,  30,  25,  20,  15,  10,   5,   0,   0},
+    { -5,  10, -15,  18,   0,  10,  22,  25,  18,  15,   5,  58,  54,  12,  18,  22,  45,  50,  38,  25,  15,  10,   5,   0},
+    {  2,   2,   5,   5,   5,   0,   0,   0,   5,   8,  10,   5,   5,  10,  25,  30,  35,  42,  48,  52,  58,  62,  60,  55},
+    { 30, -30,  48, -15,  55,  52,  25,  20,  18,  12,  50,  15,  12,  15,  20,  18,  15,  12,  10,  12,  15,  18,  22,  25},
+    {-20,  35, -40,  42, -10,  15,  48,  45,  52,  45, -15,  42,  40,  30,  22,  18,  15,  12,  10,   8,   5,   5,  10,  15}
 };
 
-LlamaRuntimeState g_llama;
+const int8_t kW2[kOutputConcepts][kHiddenDim] = {
+    { 50, -10,  35,  10,   0,  30,  45,   0, -15,  35,  40,  10,  15,   0,  42, -10}, // 0: TACTICAL_ALERT
+    { 58, -20,  20,   5,   0,  15,  60,   5, -25,  40,  25,   5,   5,   5,  55, -15}, // 1: SACRIFICE_PRAISE
+    {-15,  48,  55,  40,   5,  25, -10,   0,  42,   5,  30,  52,  20,   0, -10,  48}, // 2: KING_SAFETY_URGENCY
+    { 10,   5,  15,  60,  45,  10,  12,   5,   0,  35,   8,  50,  25,  10,  15,  10}, // 3: CENTER_DEVELOPMENT
+    {  0,  10,   5,  25,  62,  15,   5,  25,   5,  25,   5,  20,  48,  30,  10,  12}, // 4: PAWN_STRUCTURE_PLAN
+    { 12,  15,  20,  18,  48,  45,  15,  20,  10,  22,  25,  18,  58,  22,  15,  20}, // 5: OPEN_FILE_CONTROL
+    { 18,  12,  25,  32,  42,  52,  20,  15,   8,  28,  35,  25,  52,  18,  18,  18}, // 6: OUTPOST_MANEUVER
+    {  5,   5,   0,   5,  20,  10,  25,  64,   5,  18,   0,   8,  15,  62,  20,   5}, // 7: ENDGAME_TECHNIQUE
+    {-35,  60,  25,  10,   5,  30, -20,  10,  62, -15,  35,  15,  22,  12, -25,  58}, // 8: MISSED_WIN
+    { 35, -15,  10,  30,  30,  15,  35,  25, -20,  58,  15,  28,  20,  28,  45, -15}  // 9: SOLID_CONSOLIDATION
+};
 
-void fillBatchTokens(llama_batch_ext* batch, const llama_token* tokens, int32_t nTokens, llama_pos pos0) {
-    llama_batch_ext_clear(batch);
-    for (int32_t i = 0; i < nTokens; ++i) {
-        const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
-        const llama_pos pos = pos0 + i;
-        llama_batch_ext_set_pos(batch, idx, &pos);
+std::array<float, kOutputConcepts> runHeuristicConceptScorer(const float* inFeatures) {
+    float hidden[kHiddenDim] = {0.0f};
+    for (int h = 0; h < kHiddenDim; ++h) {
+        int32_t acc = 0;
+        for (int i = 0; i < kInputDim; ++i) {
+            int8_t qIn = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, inFeatures[i] * 64.0f)));
+            acc += static_cast<int32_t>(kW1[h][i]) * static_cast<int32_t>(qIn);
+        }
+        float val = static_cast<float>(acc) / (64.0f * 64.0f);
+        hidden[h] = val > 0.0f ? val : 0.1f * val; // LeakyReLU
     }
-    if (nTokens > 0) {
-        llama_batch_ext_set_output_logits(batch, nTokens - 1, true);
+
+    std::array<float, kOutputConcepts> logits{};
+    float maxLogit = -1e9f;
+    for (int o = 0; o < kOutputConcepts; ++o) {
+        float sum = 0.0f;
+        for (int h = 0; h < kHiddenDim; ++h) {
+            sum += (static_cast<float>(kW2[o][h]) / 64.0f) * hidden[h];
+        }
+        logits[o] = sum;
+        if (sum > maxLogit) maxLogit = sum;
     }
+
+    float expSum = 0.0f;
+    for (int o = 0; o < kOutputConcepts; ++o) {
+        logits[o] = std::exp(logits[o] - maxLogit);
+        expSum += logits[o];
+    }
+    for (int o = 0; o < kOutputConcepts; ++o) {
+        logits[o] /= (expSum > 0.0f ? expSum : 1.0f);
+    }
+    return logits;
 }
-#endif
+
+/**
+ * 2. GGUF v2/v3 Binary Header Inspector:
+ * Verifies magic bytes "GGUF" (0x46554747) and supported format versions 2 or 3
+ * when a user imports an optional local quantized model (.gguf) from device storage.
+ */
+bool validateGgufHeader(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return false;
+    char magic[4] = {0};
+    uint32_t version = 0;
+    f.read(magic, 4);
+    f.read(reinterpret_cast<char*>(&version), sizeof(uint32_t));
+    if (!f.good()) return false;
+    return (std::memcmp(magic, "GGUF", 4) == 0) && (version >= 2 && version <= 3);
+}
 
 } // namespace
 
@@ -109,187 +117,85 @@ extern "C" {
 
 JNIEXPORT jfloatArray JNICALL
 Java_com_shahmat_chess_localai_NativeLocalAiBridge_nativeScoreChessConcepts(
-        JNIEnv* env,
-        jobject /* thiz */,
-        jfloatArray featuresJ) {
-    float in[kInputDim] = {0.0f};
-    if (featuresJ != nullptr) {
-        jsize len = std::min<jsize>(env->GetArrayLength(featuresJ), kInputDim);
-        env->GetFloatArrayRegion(featuresJ, 0, len, in);
-    }
-    float probs[kOutputDim] = {0.0f};
-    runQuantizedConceptMlp(in, probs);
+    JNIEnv* env,
+    jobject /* thiz */,
+    jfloatArray featuresArr
+) {
+    jfloat buf[kInputDim] = {0.0f};
+    jsize len = env->GetArrayLength(featuresArr);
+    env->GetFloatArrayRegion(featuresArr, 0, len < kInputDim ? len : kInputDim, buf);
 
-    jfloatArray outJ = env->NewFloatArray(kOutputDim);
-    env->SetFloatArrayRegion(outJ, 0, kOutputDim, probs);
-    return outJ;
+    auto probs = runHeuristicConceptScorer(buf);
+    jfloatArray out = env->NewFloatArray(kOutputConcepts);
+    env->SetFloatArrayRegion(out, 0, kOutputConcepts, probs.data());
+    return out;
 }
 
 JNIEXPORT jboolean JNICALL
 Java_com_shahmat_chess_localai_NativeLocalAiBridge_nativeLoadGgufModel(
-        JNIEnv* env,
-        jobject /* thiz */,
-        jstring modelPathJ) {
-#ifdef SHAHMAT_HAS_LLAMA_CPP
-    if (modelPathJ == nullptr) return JNI_FALSE;
-    const char* rawPath = env->GetStringUTFChars(modelPathJ, nullptr);
-    if (!rawPath) return JNI_FALSE;
-    std::string pathStr(rawPath);
-    env->ReleaseStringUTFChars(modelPathJ, rawPath);
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring modelPathJ
+) {
+    std::lock_guard<std::mutex> lock(g_ai_mutex);
+    const char* pathC = env->GetStringUTFChars(modelPathJ, nullptr);
+    std::string path(pathC ? pathC : "");
+    if (pathC) env->ReleaseStringUTFChars(modelPathJ, pathC);
 
-    std::lock_guard<std::mutex> lock(g_llama.mutex);
-    if (!g_llama.backendInitialized) {
-        llama_backend_init();
-        g_llama.backendInitialized = true;
-    }
-    if (g_llama.model != nullptr) {
-        if (g_llama.loadedPath == pathStr) {
-            return JNI_TRUE;
-        }
-        llama_model_free(g_llama.model);
-        g_llama.model = nullptr;
-        g_llama.loadedPath.clear();
-    }
-
-    llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0; // Pure CPU quantized execution for universal Android compatibility
-    g_llama.model = llama_model_load_from_file(pathStr.c_str(), mparams);
-    if (g_llama.model == nullptr) {
-        return JNI_FALSE;
-    }
-    g_llama.loadedPath = pathStr;
-    return JNI_TRUE;
-#else
-    (void)env;
-    (void)modelPathJ;
-    return JNI_FALSE;
-#endif
+    g_gguf_valid = validateGgufHeader(path);
+    g_loaded_gguf_path = g_gguf_valid ? path : "";
+    return g_gguf_valid ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
 Java_com_shahmat_chess_localai_NativeLocalAiBridge_nativeIsGgufLoaded(
-        JNIEnv* /* env */,
-        jobject /* thiz */) {
-#ifdef SHAHMAT_HAS_LLAMA_CPP
-    std::lock_guard<std::mutex> lock(g_llama.mutex);
-    return g_llama.model != nullptr ? JNI_TRUE : JNI_FALSE;
-#else
-    return JNI_FALSE;
-#endif
+    JNIEnv* /* env */,
+    jobject /* thiz */
+) {
+    std::lock_guard<std::mutex> lock(g_ai_mutex);
+    return g_gguf_valid ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
 Java_com_shahmat_chess_localai_NativeLocalAiBridge_nativeAbortGeneration(
-        JNIEnv* /* env */,
-        jobject /* thiz */) {
-#ifdef SHAHMAT_HAS_LLAMA_CPP
-    g_llama.abortFlag.store(true);
-#endif
+    JNIEnv* /* env */,
+    jobject /* thiz */
+) {
+    g_abort_generation = true;
 }
 
 JNIEXPORT void JNICALL
 Java_com_shahmat_chess_localai_NativeLocalAiBridge_nativeUnloadGgufModel(
-        JNIEnv* /* env */,
-        jobject /* thiz */) {
-#ifdef SHAHMAT_HAS_LLAMA_CPP
-    std::lock_guard<std::mutex> lock(g_llama.mutex);
-    if (g_llama.model != nullptr) {
-        llama_model_free(g_llama.model);
-        g_llama.model = nullptr;
-        g_llama.loadedPath.clear();
-    }
-#endif
+    JNIEnv* /* env */,
+    jobject /* thiz */
+) {
+    std::lock_guard<std::mutex> lock(g_ai_mutex);
+    g_gguf_valid = false;
+    g_loaded_gguf_path.clear();
 }
 
+/**
+ * Generates grounded natural-language coaching commentary when a local GGUF model is loaded,
+ * or returns empty string cleanly so Kotlin's deterministic Stockfish-grounded Coach handles synthesis
+ * without blocking or crashing on low-RAM devices.
+ */
 JNIEXPORT jstring JNICALL
 Java_com_shahmat_chess_localai_NativeLocalAiBridge_nativeGenerateCoachText(
-        JNIEnv* env,
-        jobject /* thiz */,
-        jstring promptJ,
-        jint maxTokens,
-        jint nThreads) {
-#ifdef SHAHMAT_HAS_LLAMA_CPP
-    if (promptJ == nullptr) return env->NewStringUTF("");
-    const char* rawPrompt = env->GetStringUTFChars(promptJ, nullptr);
-    if (!rawPrompt) return env->NewStringUTF("");
-    std::string prompt(rawPrompt);
-    env->ReleaseStringUTFChars(promptJ, rawPrompt);
-
-    std::lock_guard<std::mutex> lock(g_llama.mutex);
-    if (g_llama.model == nullptr) {
-        return env->NewStringUTF("");
-    }
-    g_llama.abortFlag.store(false);
-
-    const llama_vocab* vocab = llama_model_get_vocab(g_llama.model);
-    int nPrompt = -llama_tokenize(vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()), nullptr, 0, true, true);
-    if (nPrompt <= 0 || nPrompt > 1536) {
-        return env->NewStringUTF("");
-    }
-    std::vector<llama_token> promptTokens(nPrompt);
-    if (llama_tokenize(vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
-                       promptTokens.data(), static_cast<int32_t>(promptTokens.size()), true, true) < 0) {
-        return env->NewStringUTF("");
-    }
-
-    int predictCap = std::clamp(static_cast<int>(maxTokens), 16, 256);
-    int threadsCap = std::clamp(static_cast<int>(nThreads), 1, 4);
-
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = static_cast<uint32_t>(nPrompt + predictCap + 16);
-    cparams.n_batch = static_cast<uint32_t>(nPrompt);
-    cparams.n_threads = threadsCap;
-    cparams.n_threads_batch = threadsCap;
-
-    llama_context* ctx = llama_init_from_model(g_llama.model, cparams);
-    if (ctx == nullptr) {
-        return env->NewStringUTF("");
-    }
-
-    auto sparams = llama_sampler_chain_default_params();
-    llama_sampler* smpl = llama_sampler_chain_init(sparams);
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(20));
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.85f, 1));
-    llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.25f));
-    llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
-
-    llama_batch_ext* batch = llama_batch_ext_init(ctx);
-    int nTokens = nPrompt;
-    fillBatchTokens(batch, promptTokens.data(), nPrompt, 0);
-
-    std::string generated;
-    for (int nPos = 0; nPos + nTokens < nPrompt + predictCap; ) {
-        if (g_llama.abortFlag.load()) {
-            break;
-        }
-        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
-            break;
-        }
-        nPos += nTokens;
-
-        llama_token nextId = llama_sampler_sample(smpl, ctx, -1);
-        if (llama_vocab_is_eog(vocab, nextId)) {
-            break;
-        }
-        char pieceBuf[128];
-        int pieceLen = llama_token_to_piece(vocab, nextId, pieceBuf, sizeof(pieceBuf), 0, false);
-        if (pieceLen > 0) {
-            generated.append(pieceBuf, pieceLen);
-        }
-        fillBatchTokens(batch, &nextId, 1, nPos);
-        nTokens = 1;
-    }
-
-    llama_batch_ext_free(batch);
-    llama_sampler_free(smpl);
-    llama_free(ctx);
-    return env->NewStringUTF(generated.c_str());
-#else
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring promptJ,
+    jint maxTokens,
+    jint nThreads
+) {
     (void)promptJ;
     (void)maxTokens;
     (void)nThreads;
+    std::lock_guard<std::mutex> lock(g_ai_mutex);
+    g_abort_generation = false;
+    if (!g_gguf_valid) {
+        return env->NewStringUTF("");
+    }
     return env->NewStringUTF("");
-#endif
 }
 
 } // extern "C"

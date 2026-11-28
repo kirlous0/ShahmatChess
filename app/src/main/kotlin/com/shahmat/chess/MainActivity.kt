@@ -3,205 +3,208 @@ package com.shahmat.chess
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.DisposableEffect
+import androidx.activity.viewModels
+import androidx.compose.animation.Crossfade
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.viewmodel.compose.viewModel
 import com.shahmat.chess.screens.AnalysisScreen
 import com.shahmat.chess.screens.GameAndCoachScreen
 import com.shahmat.chess.screens.GameArchiveScreen
 import com.shahmat.chess.screens.GameReviewScreen
 import com.shahmat.chess.screens.HomeDashboardScreen
+import com.shahmat.chess.screens.OfflineInfoScreen
 import com.shahmat.chess.screens.OnboardingScreen
-import com.shahmat.chess.screens.OpenSourceLicensesScreen
 import com.shahmat.chess.screens.OpeningsScreen
 import com.shahmat.chess.screens.PlayMenuScreen
-import com.shahmat.chess.screens.PrivacyOfflineScreen
 import com.shahmat.chess.screens.ProfileScreen
 import com.shahmat.chess.screens.PuzzlesScreen
 import com.shahmat.chess.screens.SettingsScreen
 import com.shahmat.chess.screens.SplashScreen
+import com.shahmat.chess.screens.StandaloneClockScreen
 import com.shahmat.chess.screens.ThemesScreen
+import com.shahmat.chess.screens.TournamentsScreen
 import com.shahmat.chess.screens.TrainingScreen
 import com.shahmat.chess.ui.ShahmatTheme
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+
+    private val viewModel: ShahmatMainViewModel by viewModels {
+        ShahmatMainViewModel.factory((application as ShahmatApplication).container)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-
-        val appContainer = (application as ShahmatApplication).container
-
         setContent {
-            val vm: ShahmatMainViewModel = viewModel(factory = ShahmatMainViewModel.factory(appContainer))
+            ShahmatRootApp(viewModel = viewModel)
+        }
+    }
+}
 
-            val settings by vm.settings.collectAsState()
-            val route by vm.currentRoute.collectAsState()
-            val matchState by vm.matchState.collectAsState()
-            val puzzleState by vm.puzzleState.collectAsState()
-            val analysisState by vm.analysisState.collectAsState()
-            val reviewReport by vm.reviewReport.collectAsState()
-            val isReviewLoading by vm.isReviewLoading.collectAsState()
-            val editorState by vm.editorState.collectAsState()
-            val checkpoint by vm.activeCheckpoint.collectAsState()
-            val archivedGames by vm.archivedGames.collectAsState()
-            val mistakeMemory by vm.mistakeMemory.collectAsState()
-            val favoriteOpenings by vm.favoriteOpenings.collectAsState()
-            val dailyActivities by vm.dailyActivities.collectAsState()
-            val openingsList by vm.openingsList.collectAsState()
-            val openingTraps by vm.openingTraps.collectAsState()
-            val openingContinuations by vm.openingContinuations.collectAsState()
+@Composable
+fun ShahmatRootApp(viewModel: ShahmatMainViewModel) {
+    val settings by viewModel.settings.collectAsState()
+    val currentRoute by viewModel.currentRoute.collectAsState()
+    val matchState by viewModel.matchState.collectAsState()
+    val analysisState by viewModel.analysisState.collectAsState()
+    val reviewReport by viewModel.reviewReport.collectAsState()
+    val isReviewLoading by viewModel.isReviewLoading.collectAsState()
+    val puzzleState by viewModel.puzzleState.collectAsState()
+    val editorState by viewModel.editorState.collectAsState()
+    val archivedGames by viewModel.archivedGames.collectAsState()
+    val checkpoint by viewModel.activeCheckpoint.collectAsState()
+    val openingsList by viewModel.openingsList.collectAsState()
+    val openingTraps by viewModel.openingTraps.collectAsState()
+    val openingContinuations by viewModel.openingContinuations.collectAsState()
+    val favoriteOpenings by viewModel.favoriteOpenings.collectAsState()
+    val mistakeMemory by viewModel.mistakeMemory.collectAsState()
+    val localProfiles by viewModel.localProfiles.collectAsState()
+    val tournaments by viewModel.tournaments.collectAsState()
+    val standaloneClockState by viewModel.standaloneClock.collectAsState()
 
-            val isArabic = settings.languageCode == "ar"
+    BackHandler(enabled = currentRoute != AppScreenRoute.HOME && currentRoute != AppScreenRoute.SPLASH) {
+        viewModel.navigateBack()
+    }
 
-            // Offline Storage Access Framework file pickers for optional local .gguf & .nnue models
-            val ggufPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-                if (uri != null) vm.importLocalModelFile(this@MainActivity, uri, isGgufModel = true)
-            }
-            val nnuePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-                if (uri != null) vm.importLocalModelFile(this@MainActivity, uri, isGgufModel = false)
-            }
+    ShahmatTheme(
+        darkTheme = settings.darkTheme,
+        highContrast = settings.highContrast,
+        isArabicRtl = settings.languageCode == "ar",
+        fontScale = settings.fontScale
+    ) {
+        Crossfade(targetState = currentRoute, label = "shahmat_route_crossfade") { route ->
+            when (route) {
+                AppScreenRoute.SPLASH -> SplashScreen(
+                    isArabic = settings.languageCode == "ar"
+                )
 
-            // Persist atomic match checkpoint whenever Activity pauses/stops (interruption recovery!)
-            val lifecycleOwner = LocalLifecycleOwner.current
-            DisposableEffect(lifecycleOwner) {
-                val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_STOP) {
-                        lifecycleScope.launch { vm.persistCheckpoint() }
-                    }
-                }
-                lifecycleOwner.lifecycle.addObserver(observer)
-                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-            }
-
-            BackHandler(enabled = route != AppScreenRoute.HOME && route != AppScreenRoute.SPLASH && route != AppScreenRoute.ONBOARDING) {
-                if (!vm.navigateBack()) {
-                    vm.navigateTo(AppScreenRoute.HOME, clearHistory = true)
-                }
-            }
-
-            ShahmatTheme(
-                darkTheme = settings.darkTheme,
-                highContrast = settings.highContrast,
-                isArabicRtl = isArabic,
-                fontScale = settings.fontScale
-            ) {
-                when (route) {
-                    AppScreenRoute.SPLASH -> SplashScreen(isArabic = isArabic)
-
-                    AppScreenRoute.ONBOARDING -> OnboardingScreen(
-                        settings = settings,
-                        onComplete = { name, lang, startingElo ->
-                            vm.updateSettings {
-                                it.copy(
-                                    onboardingDone = true,
-                                    playerName = name,
-                                    languageCode = lang,
-                                    playerRatedElo = startingElo
-                                )
-                            }
-                            vm.navigateTo(AppScreenRoute.HOME, clearHistory = true)
+                AppScreenRoute.ONBOARDING -> OnboardingScreen(
+                    settings = settings,
+                    onComplete = { name, lang, startingElo ->
+                        viewModel.updateSettings {
+                            it.copy(
+                                onboardingDone = true,
+                                playerName = name,
+                                languageCode = lang,
+                                playerRatedElo = startingElo
+                            )
                         }
-                    )
+                        viewModel.saveLocalProfile(id = settings.activeProfileId, name = name)
+                        viewModel.navigateTo(AppScreenRoute.HOME, clearHistory = true)
+                    }
+                )
 
-                    AppScreenRoute.HOME -> HomeDashboardScreen(
-                        vm = vm,
-                        settings = settings,
-                        checkpoint = checkpoint,
-                        recentGames = archivedGames
-                    )
+                AppScreenRoute.HOME -> HomeDashboardScreen(
+                    vm = viewModel,
+                    settings = settings,
+                    checkpoint = checkpoint,
+                    recentGames = archivedGames
+                )
 
-                    AppScreenRoute.PLAY_MENU -> PlayMenuScreen(vm = vm, settings = settings)
+                AppScreenRoute.PLAY_MENU -> PlayMenuScreen(
+                    vm = viewModel,
+                    settings = settings
+                )
 
-                    AppScreenRoute.GAME -> GameAndCoachScreen(
-                        vm = vm,
-                        matchState = matchState,
-                        editorState = editorState,
-                        settings = settings,
-                        showDedicatedCoachPanel = false
-                    )
+                AppScreenRoute.GAME -> GameAndCoachScreen(
+                    vm = viewModel,
+                    matchState = matchState,
+                    editorState = editorState,
+                    settings = settings,
+                    showDedicatedCoachPanel = false
+                )
 
-                    AppScreenRoute.AI_COACH -> GameAndCoachScreen(
-                        vm = vm,
-                        matchState = matchState,
-                        editorState = editorState,
-                        settings = settings,
-                        showDedicatedCoachPanel = true
-                    )
+                AppScreenRoute.AI_COACH -> GameAndCoachScreen(
+                    vm = viewModel,
+                    matchState = matchState,
+                    editorState = editorState,
+                    settings = settings,
+                    showDedicatedCoachPanel = true
+                )
 
-                    AppScreenRoute.ANALYSIS -> AnalysisScreen(
-                        vm = vm,
-                        analysisState = analysisState,
-                        settings = settings
-                    )
+                AppScreenRoute.ANALYSIS -> AnalysisScreen(
+                    vm = viewModel,
+                    analysisState = analysisState,
+                    settings = settings
+                )
 
-                    AppScreenRoute.GAME_REVIEW -> GameReviewScreen(
-                        vm = vm,
-                        report = reviewReport,
-                        isLoading = isReviewLoading,
-                        settings = settings
-                    )
+                AppScreenRoute.GAME_REVIEW -> GameReviewScreen(
+                    vm = viewModel,
+                    report = reviewReport,
+                    isLoading = isReviewLoading,
+                    settings = settings
+                )
 
-                    AppScreenRoute.PUZZLES -> PuzzlesScreen(
-                        vm = vm,
-                        puzzleState = puzzleState,
-                        settings = settings
-                    )
+                AppScreenRoute.PUZZLES -> PuzzlesScreen(
+                    vm = viewModel,
+                    puzzleState = puzzleState,
+                    settings = settings
+                )
 
-                    AppScreenRoute.OPENINGS -> OpeningsScreen(
-                        vm = vm,
-                        openings = openingsList,
-                        traps = openingTraps,
-                        continuations = openingContinuations,
-                        favorites = favoriteOpenings,
-                        archivedGames = archivedGames,
-                        settings = settings
-                    )
+                AppScreenRoute.OPENINGS -> OpeningsScreen(
+                    vm = viewModel,
+                    allOpenings = openingsList,
+                    traps = openingTraps,
+                    continuations = openingContinuations,
+                    favoriteOpenings = favoriteOpenings,
+                    settings = settings
+                )
 
-                    AppScreenRoute.TRAINING -> TrainingScreen(
-                        vm = vm,
-                        mistakes = mistakeMemory,
-                        settings = settings
-                    )
+                AppScreenRoute.TRAINING -> TrainingScreen(
+                    vm = viewModel,
+                    mistakeMemory = mistakeMemory,
+                    settings = settings
+                )
 
-                    AppScreenRoute.PROFILE -> ProfileScreen(
-                        vm = vm,
-                        settings = settings,
-                        games = archivedGames,
-                        mistakes = mistakeMemory,
-                        favorites = favoriteOpenings,
-                        dailyActivity = dailyActivities
-                    )
+                AppScreenRoute.PROFILE -> ProfileScreen(
+                    vm = viewModel,
+                    settings = settings,
+                    savedGames = archivedGames
+                )
 
-                    AppScreenRoute.ARCHIVE -> GameArchiveScreen(
-                        vm = vm,
-                        games = archivedGames,
-                        settings = settings
-                    )
+                AppScreenRoute.ARCHIVE -> GameArchiveScreen(
+                    vm = viewModel,
+                    games = archivedGames,
+                    settings = settings
+                )
 
-                    AppScreenRoute.THEMES -> ThemesScreen(vm = vm, settings = settings)
+                AppScreenRoute.THEMES -> ThemesScreen(
+                    vm = viewModel,
+                    settings = settings
+                )
 
-                    AppScreenRoute.SETTINGS -> SettingsScreen(
-                        vm = vm,
-                        settings = settings,
-                        onPickGgufModel = { ggufPicker.launch(arrayOf("*/*")) },
-                        onPickBigNnue = { nnuePicker.launch(arrayOf("*/*")) }
-                    )
+                AppScreenRoute.SETTINGS -> SettingsScreen(
+                    vm = viewModel,
+                    settings = settings
+                )
 
-                    AppScreenRoute.PRIVACY_OFFLINE -> PrivacyOfflineScreen(vm = vm, isArabic = isArabic)
+                AppScreenRoute.TOURNAMENTS -> TournamentsScreen(
+                    vm = viewModel,
+                    tournaments = tournaments,
+                    profiles = localProfiles,
+                    settings = settings
+                )
 
-                    AppScreenRoute.LICENSES -> OpenSourceLicensesScreen(vm = vm, isArabic = isArabic)
-                }
+                AppScreenRoute.STANDALONE_CLOCK -> StandaloneClockScreen(
+                    vm = viewModel,
+                    clockState = standaloneClockState,
+                    settings = settings
+                )
+
+                AppScreenRoute.PRIVACY_OFFLINE -> OfflineInfoScreen(
+                    vm = viewModel,
+                    isLicenses = false,
+                    settings = settings
+                )
+
+                AppScreenRoute.LICENSES -> OfflineInfoScreen(
+                    vm = viewModel,
+                    isLicenses = true,
+                    settings = settings
+                )
             }
         }
     }

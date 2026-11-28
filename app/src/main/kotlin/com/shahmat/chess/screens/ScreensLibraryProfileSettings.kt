@@ -1,12 +1,12 @@
 package com.shahmat.chess.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -17,18 +17,21 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.FileUpload
-import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RestoreFromTrash
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Star
@@ -49,6 +52,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -56,12 +60,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -72,293 +71,79 @@ import androidx.compose.ui.unit.sp
 import com.shahmat.chess.AppScreenRoute
 import com.shahmat.chess.GameModeType
 import com.shahmat.chess.ShahmatMainViewModel
-import com.shahmat.chess.coach.ChessConcept
+import com.shahmat.chess.classification.ClassifiedMove
+import com.shahmat.chess.classification.MoveCategory
 import com.shahmat.chess.core.ChessBoard
-import com.shahmat.chess.core.PieceColor
+import com.shahmat.chess.core.Move
 import com.shahmat.chess.core.SanPgnCodec
+import com.shahmat.chess.core.Square
 import com.shahmat.chess.database.CoachMistakeMemoryEntity
-import com.shahmat.chess.database.DailyActivityEntity
 import com.shahmat.chess.database.FavoriteOpeningEntity
 import com.shahmat.chess.database.SavedGameEntity
 import com.shahmat.chess.database.UserSettingsState
+import com.shahmat.chess.engine.EvalScore
+import com.shahmat.chess.localai.NativeLocalAiBridge
 import com.shahmat.chess.localai.PerformanceProfile
 import com.shahmat.chess.openings.EcoOpeningEntry
 import com.shahmat.chess.openings.OpeningContinuationStat
 import com.shahmat.chess.openings.OpeningTrapEntry
-import com.shahmat.chess.puzzles.PuzzleCategory
-import com.shahmat.chess.puzzles.PuzzlePlaySubMode
 import com.shahmat.chess.themes.BoardThemePreset
-import com.shahmat.chess.themes.ExportableThemePack
 import com.shahmat.chess.themes.PieceSetStyle
+import com.shahmat.chess.training.AnalysisPracticePosition
 import com.shahmat.chess.training.TrainingCurriculumCatalog
 import com.shahmat.chess.ui.InteractiveChessboard
+import com.shahmat.chess.ui.ShahmatLuxuryCard
 import com.shahmat.chess.ui.ShahmatPalette
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+import com.shahmat.chess.ui.ShahmatPillBadge
+import com.shahmat.chess.ui.ShahmatStatTile
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Screen 10: Offline Opening Explorer (3,865 ECO Openings, Plans, Continuations, Traps & Favorites).
+ * Offline Opening Explorer & Trap Trainer (3,865 ECO Openings + Live Interactive Board + Favorites).
  */
 @Composable
 fun OpeningsScreen(
     vm: ShahmatMainViewModel,
-    openings: List<EcoOpeningEntry>,
+    allOpenings: List<EcoOpeningEntry>,
     traps: List<OpeningTrapEntry>,
     continuations: List<OpeningContinuationStat>,
-    favorites: List<FavoriteOpeningEntity>,
-    archivedGames: List<SavedGameEntity>,
+    favoriteOpenings: List<FavoriteOpeningEntity>,
     settings: UserSettingsState
 ) {
     val isAr = settings.languageCode == "ar"
     var searchQuery by remember { mutableStateOf("") }
-    var activeTab by remember { mutableIntStateOf(0) } // 0=All ECO, 1=Favorites, 2=Traps
-    var selectedOpening by remember(openings) { mutableStateOf(openings.firstOrNull()) }
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = ECO Encyclopedia, 1 = Traps
+    var previewOpening by remember(allOpenings) { mutableStateOf(allOpenings.firstOrNull()) }
+    var explorerBoard by remember { mutableStateOf(ChessBoard.standardStartingBoard()) }
+    var explorerSans by remember { mutableStateOf<List<String>>(emptyList()) }
 
-    val favIds = remember(favorites) { favorites.map { it.openingId }.toSet() }
-    val localEcoCounts = remember(archivedGames) { archivedGames.groupingBy { it.openingEco }.eachCount() }
-
-    val filteredOpenings = remember(openings, searchQuery, activeTab, favIds) {
-        val base = if (activeTab == 1) openings.filter { it.id in favIds } else openings
-        if (searchQuery.isBlank()) base.take(80)
+    val favIds = remember(favoriteOpenings) { favoriteOpenings.map { it.openingId }.toSet() }
+    val filteredOpenings = remember(allOpenings, searchQuery) {
+        if (searchQuery.isBlank()) allOpenings.take(120)
         else {
-            val q = searchQuery.trim().lowercase()
-            base.filter {
-                it.eco.lowercase().contains(q) ||
-                    it.nameEn.lowercase().contains(q) ||
-                    it.nameAr.contains(q) ||
-                    it.pgn.lowercase().contains(q)
-            }.take(80)
+            val q = searchQuery.trim()
+            allOpenings.filter {
+                it.eco.contains(q, ignoreCase = true) ||
+                    it.nameEn.contains(q, ignoreCase = true) ||
+                    it.nameAr.contains(q, ignoreCase = true) ||
+                    it.pgn.contains(q, ignoreCase = true)
+            }.take(120)
         }
-    }
-
-    val previewBoard = remember(selectedOpening) {
-        var b = ChessBoard.standardStartingBoard()
-        selectedOpening?.sanMoves?.forEach { san ->
-            SanPgnCodec.parseSan(b, san)?.let { b = b.makeMove(it) }
-        }
-        b
     }
 
     Scaffold(
         topBar = {
             ScreenHeader(
-                title = if (isAr) "مستكشف الافتتاحيات (3865 افتتاحية ECO)" else "Opening Explorer (3,865 ECO)",
+                title = if (isAr) "مستكشف الافتتاحيات والفخاخ (3,865 ECO)" else "Opening Explorer (3,865 ECO)",
                 isArabic = isAr,
                 onBack = { vm.navigateBack() }
             )
         },
         bottomBar = {
             ShahmatBottomBar(current = AppScreenRoute.OPENINGS, isArabic = isAr, onNavigate = { vm.navigateTo(it) })
-        }
-    ) { padding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = activeTab == 0,
-                        onClick = { activeTab = 0 },
-                        label = { Text(if (isAr) "موسوعة ECO" else "ECO Library") }
-                    )
-                    FilterChip(
-                        selected = activeTab == 1,
-                        onClick = { activeTab = 1 },
-                        label = { Text(if (isAr) "المفضلة (${favorites.size})" else "Favorites (${favorites.size})") }
-                    )
-                    FilterChip(
-                        selected = activeTab == 2,
-                        onClick = { activeTab = 2 },
-                        label = { Text(if (isAr) "الفخاخ الشهيرة (${traps.size})" else "Famous Traps (${traps.size})") }
-                    )
-                }
-            }
-
-            if (activeTab == 2) {
-                items(traps) { trap ->
-                    EditorialCard(title = "${trap.eco} • ${if (isAr) trap.nameAr else trap.nameEn}") {
-                        val trapBoard = remember(trap.fenAfterSetup) {
-                            runCatching { ChessBoard.fromFen(trap.fenAfterSetup) }.getOrDefault(ChessBoard.standardStartingBoard())
-                        }
-                        InteractiveChessboard(
-                            board = trapBoard,
-                            onMoveSelected = {},
-                            interactionEnabled = false,
-                            boardTheme = BoardThemePreset.fromId(settings.boardThemeId),
-                            pieceSetStyle = PieceSetStyle.fromId(settings.pieceSetId),
-                            isArabic = isAr
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Text(trap.pgn, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.height(4.dp))
-                        Text(if (isAr) trap.lessonAr else trap.lessonEn, style = MaterialTheme.typography.bodyMedium)
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedButton(onClick = { vm.openAnalysisBoard(fen = trap.fenAfterSetup) }) {
-                            Text(if (isAr) "افتح في لوحة التحليل" else "Analyze Trap")
-                        }
-                    }
-                }
-            } else {
-                // Selected Opening Preview + Plans + Play / Train Buttons
-                selectedOpening?.let { op ->
-                    item {
-                        val isFav = op.id in favIds
-                        val localPlayed = localEcoCounts[op.eco] ?: op.localGamesCount
-                        EditorialCard(title = "${op.eco} • ${if (isAr) op.nameAr else op.nameEn}") {
-                            InteractiveChessboard(
-                                board = previewBoard,
-                                onMoveSelected = {},
-                                interactionEnabled = false,
-                                boardTheme = BoardThemePreset.fromId(settings.boardThemeId),
-                                pieceSetStyle = PieceSetStyle.fromId(settings.pieceSetId),
-                                isArabic = isAr
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "${op.pgn} • ${if (isAr) "مبارياتك المحلية: $localPlayed" else "Local games: $localPlayed"}",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                IconButton(onClick = { vm.toggleFavoriteOpening(op, isFav) }) {
-                                    Icon(
-                                        imageVector = if (isFav) Icons.Default.Star else Icons.Default.StarBorder,
-                                        contentDescription = "Favorite",
-                                        tint = ShahmatPalette.RoyalGold
-                                    )
-                                }
-                            }
-                            Text(if (isAr) "الفكرة الاستراتيجية: ${op.ideaAr}" else "Main Idea: ${op.ideaEn}", style = MaterialTheme.typography.bodyMedium)
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = if (isAr) "نقاط القوة: ${op.strengthsAr}" else "Strengths: ${op.strengthsEn}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = ShahmatPalette.EmeraldAccent
-                            )
-                            Text(
-                                text = if (isAr) "نقاط الحذر: ${op.weaknessesAr}" else "Watch Out: ${op.weaknessesEn}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = ShahmatPalette.CrimsonAlert
-                            )
-
-                            if (continuations.isNotEmpty()) {
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = (if (isAr) "النقلات الافتتاحية الأكثر شيوعًا: " else "Common Root Moves: ") +
-                                        continuations.take(5).joinToString("  ") { "${it.nextSan} (${it.totalGames})" },
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-
-                            Spacer(Modifier.height(10.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = {
-                                        vm.startNewMatch(
-                                            mode = GameModeType.OPENING_TRAINING,
-                                            playerColor = PieceColor.WHITE,
-                                            openingDrill = op
-                                        )
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(if (isAr) "تدرّب على الخط" else "Train Line")
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        vm.startNewMatch(
-                                            mode = GameModeType.PLAY_VS_COMPUTER,
-                                            playerColor = previewBoard.sideToMove,
-                                            customFen = previewBoard.toFen()
-                                        )
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(if (isAr) "العب ضد البوت من هنا" else "Play vs Bot")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Search Box + ECO Entries List
-                item {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        label = { Text(if (isAr) "ابحث بالاسم أو كود ECO أو النقلات (مثل Sicilian أو B90)" else "Search ECO, Opening Name, or Moves (e.g. Sicilian, C50)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                items(filteredOpenings) { op ->
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { selectedOpening = op },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (selectedOpening?.id == op.id) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("${op.eco} • ${if (isAr) op.nameAr else op.nameEn}", style = MaterialTheme.typography.titleMedium)
-                                Text(op.pgn, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            if (op.id in favIds) {
-                                Icon(Icons.Default.Star, contentDescription = null, tint = ShahmatPalette.RoyalGold)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * Screen 11: Training Hub (Personalized 6-Stage Training Journey + Endgame Drills + Analysis Practice).
- */
-@Composable
-fun TrainingScreen(
-    vm: ShahmatMainViewModel,
-    mistakes: List<CoachMistakeMemoryEntity>,
-    settings: UserSettingsState
-) {
-    val isAr = settings.languageCode == "ar"
-    var selectedTab by remember { mutableIntStateOf(0) } // 0=Journey, 1=Endgames, 2=Analysis Practice
-    var practiceIdx by remember { mutableIntStateOf(0) }
-    var chosenCandidateSan by remember { mutableStateOf<String?>(null) }
-
-    val primaryWeakness = remember(mistakes) { mistakes.firstOrNull()?.conceptKey ?: "TACTICS" }
-    val journeyStages = remember(primaryWeakness) {
-        TrainingCurriculumCatalog.buildPersonalizedJourney(primaryWeakness)
-    }
-    val endgameDrills = remember { TrainingCurriculumCatalog.endgameDrills }
-    val practicePositions = remember { TrainingCurriculumCatalog.analysisPracticePositions }
-
-    Scaffold(
-        topBar = {
-            ScreenHeader(
-                title = if (isAr) "الأكاديمية والمسار التدريبي الشخصي" else "Training Journey & Endgames",
-                isArabic = isAr,
-                onBack = { vm.navigateBack() }
-            )
         }
     ) { padding ->
         LazyColumn(
@@ -373,148 +158,159 @@ fun TrainingScreen(
                     FilterChip(
                         selected = selectedTab == 0,
                         onClick = { selectedTab = 0 },
-                        label = { Text(if (isAr) "المسار الشخصي" else "Journey (6)") }
+                        label = { Text(if (isAr) "موسوعة ECO (${allOpenings.size})" else "ECO Encyclopedia (${allOpenings.size})") }
                     )
                     FilterChip(
                         selected = selectedTab == 1,
                         onClick = { selectedTab = 1 },
-                        label = { Text(if (isAr) "تدريبات النهايات" else "Endgames (6)") }
-                    )
-                    FilterChip(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        label = { Text(if (isAr) "تدريب التقييم" else "Analysis Quiz") }
+                        label = { Text(if (isAr) "الفخاخ الافتتاحية (${traps.size})" else "Opening Traps (${traps.size})") }
                     )
                 }
             }
 
-            when (selectedTab) {
-                0 -> {
-                    items(journeyStages) { stage ->
-                        val completed = settings.totalXp >= stage.targetXp
-                        EditorialCard(
-                            title = "${stage.stageNumber}. ${if (isAr) stage.titleAr else stage.titleEn}" +
-                                if (completed) " ✓" else ""
-                        ) {
-                            Text(if (isAr) stage.descriptionAr else stage.descriptionEn, style = MaterialTheme.typography.bodyMedium)
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = if (isAr) "نقاط الخبرة المطلوبة للإتمام: ${stage.targetXp} XP (رصيدك: ${settings.totalXp} XP)"
-                                else "Milestone XP: ${stage.targetXp} XP (Yours: ${settings.totalXp} XP)",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (completed) ShahmatPalette.EmeraldAccent else MaterialTheme.colorScheme.primary
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = {
-                                    when (stage.stageNumber) {
-                                        1 -> vm.startPuzzleMode(PuzzlePlaySubMode.STANDARD, PuzzleCategory.MATE_IN_1)
-                                        2 -> vm.startPuzzleMode(PuzzlePlaySubMode.STANDARD, PuzzleCategory.FORK)
-                                        3 -> vm.navigateTo(AppScreenRoute.OPENINGS)
-                                        4 -> selectedTab = 2
-                                        5 -> selectedTab = 1
-                                        else -> vm.startPuzzleMode(PuzzlePlaySubMode.STANDARD, PuzzleCategory.ADVANCED_COMBINATIONS)
-                                    }
-                                }) {
-                                    Text(if (isAr) "ابدأ تمرين المرحلة" else "Start Stage Drill")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                1 -> {
-                    items(endgameDrills) { drill ->
-                        val stars = "★".repeat(drill.difficultyStars.coerceIn(1, 5))
-                        EditorialCard(title = "${if (isAr) drill.titleAr else drill.titleEn} ($stars)") {
-                            val dBoard = remember(drill.fen) { ChessBoard.fromFen(drill.fen) }
-                            InteractiveChessboard(
-                                board = dBoard,
-                                onMoveSelected = {},
-                                interactionEnabled = false,
-                                boardTheme = BoardThemePreset.fromId(settings.boardThemeId),
-                                pieceSetStyle = PieceSetStyle.fromId(settings.pieceSetId),
-                                isArabic = isAr
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Text(if (isAr) drill.goalAr else drill.goalEn, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+            if (selectedTab == 0) {
+                item {
+                    EditorialCard(
+                        title = previewOpening?.let { "${it.eco} • ${if (isAr) it.nameAr else it.nameEn}" }
+                            ?: (if (isAr) "استكشف النقلات على الرقعة" else "Explore on Board")
+                    ) {
+                        InteractiveChessboard(
+                            board = explorerBoard,
+                            onMoveSelected = { mv ->
+                                val san = SanPgnCodec.moveToSan(explorerBoard, mv)
+                                explorerBoard = explorerBoard.makeMove(mv)
+                                val updatedSans = explorerSans + san
+                                explorerSans = updatedSans
+                                vm.updateOpeningExplorerPrefix(updatedSans)
+                            },
+                            boardTheme = BoardThemePreset.fromId(settings.boardThemeId),
+                            pieceSetStyle = PieceSetStyle.fromId(settings.pieceSetId),
+                            coordinateStyle = settings.coordinateStyle,
+                            animationSpeedFactor = settings.animationSpeedFactor,
+                            lowEffectsMode = settings.lowEffectsMode,
+                            isArabic = isAr
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        previewOpening?.let { op ->
+                            Text(if (isAr) op.ideaAr else op.ideaEn, style = MaterialTheme.typography.bodyMedium)
                             Spacer(Modifier.height(4.dp))
-                            Text(if (isAr) drill.keyPrincipleAr else drill.keyPrincipleEn, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "✓ ${if (isAr) op.strengthsAr else op.strengthsEn}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ShahmatPalette.EmeraldAccent
+                            )
                             Spacer(Modifier.height(8.dp))
-                            Button(
-                                onClick = {
-                                    vm.startNewMatch(
-                                        mode = GameModeType.ENDGAME_TRAINING,
-                                        playerColor = dBoard.sideToMove,
-                                        endgameDrill = drill
-                                    )
-                                },
-                                modifier = Modifier.fillMaxWidth()
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        vm.startNewMatch(
+                                            mode = GameModeType.OPENING_TRAINING,
+                                            openingDrill = op
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (isAr) "تدريب تفاعلي" else "Practice Line")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        explorerBoard = ChessBoard.standardStartingBoard()
+                                        explorerSans = emptyList()
+                                        vm.updateOpeningExplorerPrefix(emptyList())
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (isAr) "إعادة الرقعة" else "Reset Board")
+                                }
+                            }
+                        }
+
+                        if (continuations.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null)
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (isAr) "العب هذه النهاية ضد Stockfish" else "Practice vs Stockfish")
+                                continuations.take(6).forEach { cont ->
+                                    AssistChip(
+                                        onClick = {
+                                            val legal = explorerBoard.generateLegalMoves().firstOrNull {
+                                                SanPgnCodec.moveToSan(explorerBoard, it) == cont.nextSan
+                                            }
+                                            if (legal != null) {
+                                                explorerBoard = explorerBoard.makeMove(legal)
+                                                val updated = explorerSans + cont.nextSan
+                                                explorerSans = updated
+                                                vm.updateOpeningExplorerPrefix(updated)
+                                            }
+                                        },
+                                        label = { Text("${cont.nextSan} (${cont.totalGames})", fontSize = 11.sp) }
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
-                else -> {
-                    item {
-                        val pos = practicePositions[practiceIdx % practicePositions.size]
-                        val pBoard = remember(pos.fen) { ChessBoard.fromFen(pos.fen) }
-                        EditorialCard(title = if (isAr) pos.titleAr else pos.titleEn) {
-                            InteractiveChessboard(
-                                board = pBoard,
-                                onMoveSelected = { mv -> chosenCandidateSan = SanPgnCodec.moveToSan(pBoard, mv) },
-                                boardTheme = BoardThemePreset.fromId(settings.boardThemeId),
-                                pieceSetStyle = PieceSetStyle.fromId(settings.pieceSetId),
-                                isArabic = isAr
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Text(
-                                text = if (isAr) "اختر النقلة الأفضل من بين النقلات المرشحة وقارنها بتقييم الماستر:"
-                                else "Select the best Grandmaster continuation among the candidate moves:",
-                                style = MaterialTheme.typography.bodyLarge
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                pos.candidateSans.forEach { candSan ->
-                                    FilterChip(
-                                        selected = chosenCandidateSan == candSan,
-                                        onClick = { chosenCandidateSan = candSan },
-                                        label = { Text(candSan) }
-                                    )
-                                }
-                            }
+                item {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        placeholder = {
+                            Text(if (isAr) "ابحث برمز ECO أو اسم الافتتاحية (مثل Sicilian, C50)..." else "Search ECO or name (e.g., Sicilian, Queen's Gambit, B90)...")
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
 
-                            if (chosenCandidateSan != null) {
-                                val correct = chosenCandidateSan == pos.bestSan
-                                Spacer(Modifier.height(8.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = if (correct) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = (if (correct) "✓ " else "✗ ") + (if (isAr) pos.gmExplanationAr else pos.gmExplanationEn),
-                                        modifier = Modifier.padding(10.dp)
-                                    )
-                                }
+                items(filteredOpenings, key = { it.id }) { op ->
+                    val isFav = op.id in favIds
+                    ShahmatLuxuryCard(
+                        onClick = {
+                            previewOpening = op
+                            var b = ChessBoard.standardStartingBoard()
+                            for (s in op.sanMoves) {
+                                val mv = SanPgnCodec.parseSan(b, s) ?: break
+                                b = b.makeMove(mv)
                             }
-
-                            Spacer(Modifier.height(10.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { vm.openAnalysisBoard(pos.fen) }, modifier = Modifier.weight(1f)) {
-                                    Text(if (isAr) "تحليل عميق" else "Open in Engine")
-                                }
-                                Button(onClick = {
-                                    chosenCandidateSan = null
-                                    practiceIdx = (practiceIdx + 1) % practicePositions.size
-                                }, modifier = Modifier.weight(1f)) {
-                                    Text(if (isAr) "الموقف التالي →" else "Next Position →")
-                                }
+                            explorerBoard = b
+                            explorerSans = op.sanMoves
+                            vm.updateOpeningExplorerPrefix(op.sanMoves)
+                        },
+                        contentPadding = PaddingValues(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${op.eco} • ${if (isAr) op.nameAr else op.nameEn}", style = MaterialTheme.typography.titleMedium)
+                                Text(op.pgn, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, maxLines = 1)
                             }
+                            IconButton(onClick = { vm.toggleFavoriteOpening(op, isFav) }) {
+                                Icon(
+                                    if (isFav) Icons.Default.Star else Icons.Default.StarBorder,
+                                    contentDescription = "Bookmark Opening",
+                                    tint = ShahmatPalette.RoyalGold
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                items(traps, key = { it.id }) { trap ->
+                    EditorialCard(title = "${trap.eco} • ${if (isAr) trap.nameAr else trap.nameEn}") {
+                        Text(trap.pgn, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.height(6.dp))
+                        Text(if (isAr) trap.lessonAr else trap.lessonEn, style = MaterialTheme.typography.bodyMedium)
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = { vm.openAnalysisBoard(fen = trap.fenAfterSetup, pgnText = trap.pgn) }) {
+                            Text(if (isAr) "استعراض الفخ على لوحة التحليل" else "Inspect Trap on Analysis Board")
                         }
                     }
                 }
@@ -524,37 +320,215 @@ fun TrainingScreen(
 }
 
 /**
- * Screen 12: Player Profile & Statistics Screen (Local Profile, W/L/D, Accuracy, Weaknesses, Progress Graph & Daily Activity).
+ * Training Academy, Personalized Journey, Middlegame Candidate Evaluation & Endgame Drills Screen.
  */
 @Composable
-fun ProfileScreen(
+fun TrainingScreen(
     vm: ShahmatMainViewModel,
-    settings: UserSettingsState,
-    games: List<SavedGameEntity>,
-    mistakes: List<CoachMistakeMemoryEntity>,
-    favorites: List<FavoriteOpeningEntity>,
-    dailyActivity: List<DailyActivityEntity>
+    mistakeMemory: List<CoachMistakeMemoryEntity>,
+    settings: UserSettingsState
 ) {
     val isAr = settings.languageCode == "ar"
-    var editedName by remember(settings.playerName) { mutableStateOf(settings.playerName) }
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Journey, 1 = Endgames, 2 = Candidate Eval
+    var activePracticePos by remember { mutableStateOf<AnalysisPracticePosition?>(null) }
 
-    val totalGames = games.size
-    val wins = games.count {
-        (it.resultCode == "1-0" && it.playerColor == "WHITE") || (it.resultCode == "0-1" && it.playerColor == "BLACK")
+    val weakestArea = remember(mistakeMemory) {
+        mistakeMemory.maxByOrNull { it.mistakeCount }?.conceptKey ?: "TACTICS"
     }
-    val draws = games.count { it.resultCode == "1/2-1/2" }
-    val losses = (totalGames - wins - draws).coerceAtLeast(0)
-    val winRate = if (totalGames > 0) (wins * 100.0 / totalGames) else 0.0
-    val avgAcc = if (games.isNotEmpty()) {
-        games.map { if (it.playerColor == "BLACK") it.blackAccuracy else it.whiteAccuracy }.average()
-    } else 0.0
+    val journeyStages = remember(weakestArea) { TrainingCurriculumCatalog.buildPersonalizedJourney(weakestArea) }
+    val endgameDrills = remember { TrainingCurriculumCatalog.endgameDrills }
+    val practicePositions = remember { TrainingCurriculumCatalog.analysisPracticePositions }
 
     Scaffold(
         topBar = {
             ScreenHeader(
-                title = if (isAr) "الملف الشخصي والإحصائيات الشاملة" else "Player Profile & Statistics",
+                title = if (isAr) "أكاديمية التدريب والنهايات" else "Training Academy & Endgames",
                 isArabic = isAr,
                 onBack = { vm.navigateBack() }
+            )
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        label = { Text(if (isAr) "مسار الإتقان (6 مراحل)" else "Mastery Journey (6)") }
+                    )
+                    FilterChip(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        label = { Text(if (isAr) "نهايات الأدوار" else "Endgame Drills") }
+                    )
+                    FilterChip(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        label = { Text(if (isAr) "تقييم النقلات المرشحة" else "Candidate Evaluation") }
+                    )
+                }
+            }
+
+            when (selectedTab) {
+                0 -> {
+                    items(journeyStages, key = { it.id }) { st ->
+                        val unlocked = settings.totalXp >= (st.targetXp / 4) || st.stageNumber <= 2
+                        EditorialCard(title = "${st.stageNumber}. ${if (isAr) st.titleAr else st.titleEn}") {
+                            Text(if (isAr) st.descriptionAr else st.descriptionEn, style = MaterialTheme.typography.bodyMedium)
+                            Spacer(Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                ShahmatPillBadge(
+                                    text = "Target ${st.targetXp} XP",
+                                    accentColor = if (unlocked) ShahmatPalette.EmeraldAccent else ShahmatPalette.RoyalGold
+                                )
+                                Button(onClick = {
+                                    when (st.recommendedMode) {
+                                        "PUZZLES" -> vm.navigateTo(AppScreenRoute.PUZZLES)
+                                        "OPENING_TRAINING" -> vm.navigateTo(AppScreenRoute.OPENINGS)
+                                        "ENDGAME_TRAINING" -> selectedTab = 1
+                                        "ANALYSIS_PRACTICE" -> selectedTab = 2
+                                        else -> vm.startNewMatch(mode = GameModeType.AI_COACH_MODE)
+                                    }
+                                }) {
+                                    Text(if (isAr) "ابدأ المرحلة" else "Launch")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                1 -> {
+                    items(endgameDrills, key = { it.id }) { drill ->
+                        EditorialCard(title = "${if (isAr) drill.titleAr else drill.titleEn}  (${"★".repeat(drill.difficultyStars)})") {
+                            Text(if (isAr) drill.goalAr else drill.goalEn, style = MaterialTheme.typography.bodyMedium)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = if (isAr) "القاعدة الذهبية: ${drill.keyPrincipleAr}" else "Key Principle: ${drill.keyPrincipleEn}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Button(onClick = {
+                                vm.startNewMatch(
+                                    mode = GameModeType.ENDGAME_TRAINING,
+                                    endgameDrill = drill
+                                )
+                            }) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isAr) "تدرب الآن أمام Stockfish" else "Practice vs Stockfish")
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    items(practicePositions, key = { it.id }) { pos ->
+                        EditorialCard(title = if (isAr) pos.titleAr else pos.titleEn) {
+                            Text(
+                                text = if (isAr) "اختر النقلة الأعمق من المرشحين: ${pos.candidateSans.joinToString(" • ")}"
+                                else "Evaluate candidate moves: ${pos.candidateSans.joinToString(" • ")}",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Button(onClick = { activePracticePos = pos }) {
+                                Text(if (isAr) "اختبر قرارك الاستراتيجي" else "Test Your Judgment")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val modalPos = activePracticePos
+    if (modalPos != null) {
+        var pickedSan by remember(modalPos) { mutableStateOf<String?>(null) }
+        val posBoard = remember(modalPos) { ChessBoard.fromFen(modalPos.fen) }
+
+        AlertDialog(
+            onDismissRequest = { activePracticePos = null },
+            title = { Text(if (isAr) modalPos.titleAr else modalPos.titleEn) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    InteractiveChessboard(board = posBoard, onMoveSelected = {}, interactionEnabled = false, isArabic = isAr)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        modalPos.candidateSans.forEach { cand ->
+                            FilterChip(
+                                selected = pickedSan == cand,
+                                onClick = { pickedSan = cand },
+                                label = { Text(cand, fontFamily = FontFamily.Monospace) }
+                            )
+                        }
+                    }
+                    if (pickedSan != null) {
+                        val correct = pickedSan == modalPos.bestSan
+                        Text(
+                            text = if (correct) {
+                                if (isAr) "✓ اختيار ماستر دقيق (${modalPos.bestSan})!" else "✓ Grandmaster Choice (${modalPos.bestSan})!"
+                            } else {
+                                if (isAr) "الأدق هو ${modalPos.bestSan}" else "Best is ${modalPos.bestSan}"
+                            },
+                            color = if (correct) ShahmatPalette.EmeraldAccent else ShahmatPalette.AmberWarning,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(if (isAr) modalPos.gmExplanationAr else modalPos.gmExplanationEn, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { activePracticePos = null }) { Text(if (isAr) "إغلاق" else "Close") }
+            }
+        )
+    }
+}
+
+/**
+ * Multi-Profile Local Player Hub, Honest Local Progress & Achievements Screen (Part 13.2 & Part 12).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ProfileScreen(
+    vm: ShahmatMainViewModel,
+    settings: UserSettingsState,
+    savedGames: List<SavedGameEntity>
+) {
+    val isAr = settings.languageCode == "ar"
+    val profiles by vm.localProfiles.collectAsState()
+    var showCreateProfileDialog by remember { mutableStateOf(false) }
+
+    val wins = savedGames.count {
+        (it.resultCode == "1-0" && it.playerColor == "WHITE") || (it.resultCode == "0-1" && it.playerColor == "BLACK")
+    }
+    val draws = savedGames.count { it.resultCode == "1/2-1/2" }
+    val losses = (savedGames.size - wins - draws).coerceAtLeast(0)
+    val avgAcc = if (savedGames.isNotEmpty()) savedGames.map { it.whiteAccuracy }.average().roundToInt() else 0
+
+    Scaffold(
+        topBar = {
+            ScreenHeader(
+                title = if (isAr) "الملفات الشخصية والإحصائيات المحلية" else "Local Player Profiles & Stats",
+                isArabic = isAr,
+                onBack = { vm.navigateBack() },
+                trailing = {
+                    Button(
+                        onClick = { showCreateProfileDialog = true },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isAr) "ملف جديد" else "Add Profile")
+                    }
+                }
             )
         },
         bottomBar = {
@@ -565,148 +539,156 @@ fun ProfileScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. Editable Player Identity & Strength
             item {
-                EditorialCard(title = if (isAr) "هوية اللاعب والتقييم المحلي" else "Player Identity & Estimated Strength") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = editedName,
-                            onValueChange = { editedName = it },
-                            label = { Text(if (isAr) "اسم اللاعب" else "Player Name") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(onClick = {
-                            if (editedName.isNotBlank()) vm.updateSettings { it.copy(playerName = editedName.trim()) }
-                        }) {
-                            Text(if (isAr) "حفظ" else "Save")
+                EditorialCard(title = if (isAr) "تبديل الملف الشخصي المحلي النشط" else "Active Local Player Profile") {
+                    profiles.forEach { prof ->
+                        val isActive = prof.id == settings.activeProfileId
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clickable { vm.selectActiveLocalProfile(prof) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f) else MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                width = if (isActive) 1.4.dp else 0.8.dp,
+                                color = if (isActive) ShahmatPalette.RoyalGold else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${prof.avatarSymbol}  ${prof.name}",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Text(
+                                        text = if (isAr) "تقييم محلي ~${prof.localEstimatedElo} • فوز ${prof.wins} / تعادل ${prof.draws} / خسارة ${prof.losses}"
+                                        else "Local Est. ~${prof.localEstimatedElo} • ${prof.wins}W / ${prof.draws}D / ${prof.losses}L",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (isActive) {
+                                    ShahmatPillBadge(text = if (isAr) "نشط" else "ACTIVE", accentColor = ShahmatPalette.EmeraldAccent)
+                                } else if (profiles.size > 1) {
+                                    IconButton(onClick = { vm.deleteLocalProfile(prof.id) }) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Delete Profile", tint = ShahmatPalette.CrimsonAlert)
+                                    }
+                                }
+                            }
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        StatMetricPill(if (isAr) "قوة اللعب" else "Est. Elo", "${settings.playerRatedElo}")
-                        StatMetricPill(if (isAr) "تصنيف الألغاز" else "Puzzle Elo", "${settings.puzzleRating}")
-                        StatMetricPill(if (isAr) "نسبة الفوز" else "Win Rate", String.format("%.0f%%", winRate))
-                        StatMetricPill(if (isAr) "متوسط الدقة" else "Avg Acc.", String.format("%.1f%%", avgAcc))
-                    }
-                }
-            }
-
-            // 2. Match Record W / L / D
-            item {
-                EditorialCard(title = if (isAr) "سجل النتائج (${totalGames} مباراة)" else "Match Record ($totalGames Games)") {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                        StatMetricPill(if (isAr) "فوز" else "Wins", "$wins")
-                        StatMetricPill(if (isAr) "تعادل" else "Draws", "$draws")
-                        StatMetricPill(if (isAr) "خسارة" else "Losses", "$losses")
-                        StatMetricPill(if (isAr) "سباق الألغاز" else "Best Rush", "${settings.bestPuzzleRush}")
-                    }
-                }
-            }
-
-            // 3. Rating Progress Graph
-            item {
-                EditorialCard(title = if (isAr) "منحنى التقدم الزمني" else "Rating Progress Graph") {
-                    val snapshots = remember(dailyActivity, settings.playerRatedElo) {
-                        val list = dailyActivity.reversed().map { it.estimatedRatingSnapshot.toFloat() }
-                        if (list.size >= 2) list else listOf(1150f, settings.playerRatedElo.toFloat())
-                    }
-                    Canvas(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(110.dp)
-                            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
-                            .padding(12.dp)
-                    ) {
-                        val minV = (snapshots.minOrNull() ?: 800f) - 60f
-                        val maxV = (snapshots.maxOrNull() ?: 1600f) + 60f
-                        val span = (maxV - minV).coerceAtLeast(100f)
-                        val stepX = size.width / (snapshots.size - 1).coerceAtLeast(1)
-                        val path = Path()
-                        snapshots.forEachIndexed { idx, v ->
-                            val x = idx * stepX
-                            val y = size.height * (1f - (v - minV) / span)
-                            if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                            drawCircle(ShahmatPalette.RoyalGold, radius = 4.dp.toPx(), center = Offset(x, y))
-                        }
-                        drawPath(path, color = ShahmatPalette.RoyalGold, style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round))
-                    }
-                }
-            }
-
-            // 4. Weakest & Strongest Areas + Targeted Training Recommendation
-            item {
-                EditorialCard(title = if (isAr) "تحليل نقاط القوة والضعف واقتراحات التدريب" else "Strengths, Weaknesses & Coach Suggestions") {
-                    if (mistakes.isEmpty()) {
-                        Text(
-                            text = if (isAr) "العب بضع مباريات مع تفعيل التصنيف الحي ليقوم المدرب برصد أنماطك المتكررة بدقة!"
-                            else "Play a few matches with live classification so the Coach maps your tactical patterns!",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                    } else {
-                        val topWeak = mistakes.take(3)
-                        Text(
-                            text = if (isAr) "أكثر المجالات التي تحتاج إلى تدريب:" else "Recurring Areas to Reinforce:",
-                            fontWeight = FontWeight.SemiBold,
-                            color = ShahmatPalette.CrimsonAlert
-                        )
-                        topWeak.forEach { m ->
-                            val concept = runCatching { ChessConcept.valueOf(m.conceptKey) }.getOrNull()
-                            val label = if (concept != null) {
-                                if (isAr) concept.titleAr else concept.titleEn
-                            } else m.conceptKey
-                            Text("• $label (${m.mistakeCount}x)", style = MaterialTheme.typography.bodyMedium)
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Button(onClick = { vm.navigateTo(AppScreenRoute.TRAINING) }) {
-                            Text(if (isAr) "افتح التدريب المخصص لمعالجة نقاط الضعف" else "Launch Targeted Weakness Training")
-                        }
-                    }
-
-                    val usedConceptKeys = mistakes.map { it.conceptKey }.toSet()
-                    val strongConcept = ChessConcept.entries.firstOrNull { it.name !in usedConceptKeys } ?: ChessConcept.PAWN_STRUCTURE
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(
-                        text = (if (isAr) "نقطة استقرار بارزة: " else "Solid Area: ") +
-                            (if (isAr) strongConcept.titleAr else strongConcept.titleEn),
-                        color = ShahmatPalette.EmeraldAccent,
-                        style = MaterialTheme.typography.labelMedium
+                        text = if (isAr) "تنويه: جميع التقييمات المعروضة هي تقديرات محلية مبنية على مبارياتك داخل الجهاز وليست تصنيفات FIDE أو أونلاين رسمية."
+                        else "Note: Ratings shown are local offline estimates computed on-device, not official FIDE or online ratings.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            // 5. Favorite Openings & Daily Activity Log
-            if (favorites.isNotEmpty()) {
-                item {
-                    EditorialCard(title = if (isAr) "الافتتاحيات المفضلة" else "Favorite Openings") {
-                        favorites.take(5).forEach { fav ->
-                            Text("★ ${fav.eco} • ${if (isAr) fav.nameAr else fav.nameEn}")
-                        }
-                    }
+            item {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ShahmatStatTile(label = if (isAr) "تقييم اللعب" else "Play Est.", value = "${settings.playerRatedElo}", modifier = Modifier.weight(1f))
+                    ShahmatStatTile(label = if (isAr) "تقييم الألغاز" else "Puzzle Est.", value = "${settings.puzzleRating}", accent = ShahmatPalette.EmeraldAccent, modifier = Modifier.weight(1f))
+                    ShahmatStatTile(label = if (isAr) "متوسط الدقة" else "Avg Acc", value = "$avgAcc%", modifier = Modifier.weight(1f))
+                    ShahmatStatTile(label = "XP", value = "${settings.totalXp}", modifier = Modifier.weight(1f))
                 }
             }
 
-            if (dailyActivity.isNotEmpty()) {
-                item {
-                    EditorialCard(title = if (isAr) "النشاط اليومي المحلي" else "Daily Activity Log") {
-                        dailyActivity.take(7).forEach { day ->
-                            Text(
-                                text = "${day.dateIso}: ${day.gamesPlayed} games • ${day.puzzlesSolved} puzzles • +${day.xpEarned} XP",
-                                style = MaterialTheme.typography.bodyMedium
+            item {
+                EditorialCard(title = if (isAr) "سجل المباريات والأوسمة" else "Match Record & Achievements") {
+                    Text(
+                        text = if (isAr) "إجمالي المباريات: ${savedGames.size}  •  انتصارات: $wins  •  تعادل: $draws  •  خسائر: $losses"
+                        else "Total Matches: ${savedGames.size}  •  Wins: $wins  •  Draws: $draws  •  Losses: $losses",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    val badges = listOf(
+                        (savedGames.isNotEmpty()) to (if (isAr) "أول مباراة محفوظة" else "First Match Completed"),
+                        (wins >= 1) to (if (isAr) "أول انتصار" else "First Victory"),
+                        (settings.bestPuzzleStreak >= 5) to (if (isAr) "سلسلة 5 ألغاز" else "5-Puzzle Streak"),
+                        (settings.puzzleRating >= 1400) to (if (isAr) "تكتيكي متمرس (1400+)" else "Sharp Tactician (1400+)"),
+                        (settings.totalXp >= 150) to (if (isAr) "طالب الأكاديمية" else "Academy Scholar")
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        badges.forEach { (unlocked, title) ->
+                            AssistChip(
+                                onClick = {},
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.EmojiEvents,
+                                        contentDescription = null,
+                                        tint = if (unlocked) ShahmatPalette.RoyalGold else Color.Gray
+                                    )
+                                },
+                                label = { Text(title) }
                             )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { vm.navigateTo(AppScreenRoute.ARCHIVE) }, modifier = Modifier.weight(1f)) {
+                            Text(if (isAr) "الأرشيف" else "Archive")
+                        }
+                        OutlinedButton(onClick = { vm.navigateTo(AppScreenRoute.TOURNAMENTS) }, modifier = Modifier.weight(1f)) {
+                            Text(if (isAr) "البطولات" else "Tournaments")
                         }
                     }
                 }
             }
         }
     }
+
+    if (showCreateProfileDialog) {
+        var name by remember { mutableStateOf("") }
+        var avatar by remember { mutableStateOf("♞") }
+        AlertDialog(
+            onDismissRequest = { showCreateProfileDialog = false },
+            title = { Text(if (isAr) "إضافة ملف لاعب محلي" else "New Local Player Profile") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text(if (isAr) "اسم اللاعب" else "Player Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("♔", "♕", "♖", "♗", "♘", "♚", "♛", "♞").forEach { sym ->
+                            FilterChip(
+                                selected = avatar == sym,
+                                onClick = { avatar = sym },
+                                label = { Text(sym, fontSize = 16.sp) }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    vm.saveLocalProfile(name = name.ifBlank { "Player" }, avatarSymbol = avatar)
+                    showCreateProfileDialog = false
+                }) { Text(if (isAr) "إضافة" else "Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateProfileDialog = false }) { Text(if (isAr) "إلغاء" else "Cancel") }
+            }
+        )
+    }
 }
 
 /**
- * Screen 13: Local Game Archive & PGN/FEN Manager Screen.
+ * Enhanced Game Archive & PGN/FEN Manager with Search, Mode Filters, Delete Confirmation & Soft-Delete Trash Restore (Part 12 & Bug I).
  */
 @Composable
 fun GameArchiveScreen(
@@ -717,21 +699,33 @@ fun GameArchiveScreen(
     val isAr = settings.languageCode == "ar"
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
-    var query by remember { mutableStateOf("") }
-    var showImportModal by remember { mutableStateOf(false) }
-    var importText by remember { mutableStateOf("") }
+    val trashedGames by vm.trashedGames.collectAsState()
 
-    val filtered = remember(games, query) {
-        if (query.isBlank()) games
-        else {
-            val q = query.trim().lowercase()
-            games.filter {
-                it.whiteName.lowercase().contains(q) ||
-                    it.blackName.lowercase().contains(q) ||
-                    it.openingEco.lowercase().contains(q) ||
-                    it.openingNameEn.lowercase().contains(q) ||
-                    it.openingNameAr.contains(q) ||
-                    it.resultCode.contains(q)
+    var searchQuery by remember { mutableStateOf("") }
+    var activeFilter by remember { mutableStateOf("ALL") } // ALL, CLASSIC, BOT, 2P, TRASH
+    var showImportPgnDialog by remember { mutableStateOf(false) }
+    var importPgnText by remember { mutableStateOf("") }
+    var pendingDeleteGame by remember { mutableStateOf<SavedGameEntity?>(null) }
+
+    val fmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US) }
+
+    val displayedGames = remember(games, trashedGames, searchQuery, activeFilter) {
+        if (activeFilter == "TRASH") {
+            trashedGames
+        } else {
+            games.filter { g ->
+                val matchesSearch = searchQuery.isBlank() ||
+                    g.whiteName.contains(searchQuery, ignoreCase = true) ||
+                    g.blackName.contains(searchQuery, ignoreCase = true) ||
+                    g.openingNameEn.contains(searchQuery, ignoreCase = true) ||
+                    g.openingEco.contains(searchQuery, ignoreCase = true)
+                val matchesMode = when (activeFilter) {
+                    "BOT" -> g.gameMode != GameModeType.LOCAL_2_PLAYERS.name
+                    "2P" -> g.gameMode == GameModeType.LOCAL_2_PLAYERS.name || g.playerColor == "BOTH"
+                    "CLASSIC" -> g.gameMode == GameModeType.CLASSIC_CHESS.name
+                    else -> true
+                }
+                matchesSearch && matchesMode
             }
         }
     }
@@ -739,12 +733,12 @@ fun GameArchiveScreen(
     Scaffold(
         topBar = {
             ScreenHeader(
-                title = if (isAr) "أرشيف المباريات المحفوظة (${games.size})" else "Saved Game Archive (${games.size})",
+                title = if (isAr) "أرشيف المباريات واستيراد/تصدير PGN" else "Game Archive & PGN Manager",
                 isArabic = isAr,
                 onBack = { vm.navigateBack() },
                 trailing = {
-                    IconButton(onClick = { showImportModal = true }) {
-                        Icon(Icons.Default.FileUpload, contentDescription = "Import PGN/FEN")
+                    IconButton(onClick = { showImportPgnDialog = true }) {
+                        Icon(Icons.Default.FileUpload, contentDescription = "Import PGN", tint = MaterialTheme.colorScheme.primary)
                     }
                 }
             )
@@ -759,58 +753,89 @@ fun GameArchiveScreen(
         ) {
             item {
                 OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    label = { Text(if (isAr) "ابحث باسم اللاعب أو الافتتاحية أو النتيجة..." else "Search player, ECO, opening, result...") },
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    placeholder = { Text(if (isAr) "ابحث باسم اللاعب أو الافتتاحية أو رمز ECO..." else "Search player, opening, or ECO...") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "ALL" to (if (isAr) "الكل (${games.size})" else "All (${games.size})"),
+                        "CLASSIC" to (if (isAr) "كلاسيكي" else "Classic"),
+                        "BOT" to (if (isAr) "ضد البوت" else "Vs Bot"),
+                        "2P" to (if (isAr) "لاعبان" else "Local 2P"),
+                        "TRASH" to (if (isAr) "المهملات (${trashedGames.size})" else "Trash (${trashedGames.size})")
+                    ).forEach { (id, lbl) ->
+                        FilterChip(
+                            selected = activeFilter == id,
+                            onClick = { activeFilter = id },
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
             }
 
-            if (filtered.isEmpty()) {
+            if (displayedGames.isEmpty()) {
                 item {
-                    Text(
-                        text = if (isAr) "لا توجد مباريات مطابقة. يمكنك أيضًا استيراد PGN أو FEN من الزر العلوي!"
-                        else "No matching games found. Tap the top upload icon to import any PGN or FEN!",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    ShahmatLuxuryCard {
+                        Text(
+                            text = if (activeFilter == "TRASH") {
+                                if (isAr) "سلة المحذوفات فارغة." else "Trash is empty."
+                            } else {
+                                if (isAr) "لا توجد مباريات مطابقة للبحث — يمكنك استيراد ملف PGN من الأعلى."
+                                else "No matching archived games — tap the upload icon above to import any PGN."
+                            }
+                        )
+                    }
                 }
             } else {
-                items(filtered, key = { it.id }) { g ->
-                    EditorialCard(title = "${g.whiteName} vs ${g.blackName} (${g.resultCode})") {
+                items(displayedGames, key = { it.id }) { g ->
+                    EditorialCard(title = "${g.whiteName} vs ${g.blackName}  (${g.resultCode})") {
                         Text(
-                            text = "${g.openingEco} • ${if (isAr) g.openingNameAr else g.openingNameEn} • Acc: ${g.whiteAccuracy}% / ${g.blackAccuracy}%",
-                            style = MaterialTheme.typography.bodyMedium
+                            text = "${g.openingEco} • ${if (isAr) g.openingNameAr else g.openingNameEn}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "${fmt.format(Date(g.createdAtEpochMs))} • ${g.timeControlLabel} • Acc ${g.whiteAccuracy.roundToInt()}%/${g.blackAccuracy.roundToInt()}%",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(Modifier.height(8.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Button(onClick = { vm.launchArchiveGameReview(g) }) {
-                                Text(if (isAr) "مراجعة" else "Review")
+                        if (activeFilter == "TRASH") {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { vm.restoreArchivedGame(g.id) }) {
+                                    Icon(Icons.Default.RestoreFromTrash, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (isAr) "استعادة المباراة" else "Restore")
+                                }
+                                OutlinedButton(onClick = { vm.permanentlyDeleteArchivedGame(g.id) }) {
+                                    Text(if (isAr) "حذف نهائي" else "Delete Forever", color = ShahmatPalette.CrimsonAlert)
+                                }
                             }
-                            OutlinedButton(onClick = { vm.openAnalysisBoard(pgnText = g.pgnText) }) {
-                                Text(if (isAr) "إعادة عرض" else "Replay")
-                            }
-                            OutlinedButton(onClick = {
-                                vm.startNewMatch(
-                                    mode = GameModeType.CONTINUE_FROM_POSITION,
-                                    customFen = g.finalFen
-                                )
-                            }) {
-                                Text(if (isAr) "استكمال" else "Continue")
-                            }
-                            IconButton(onClick = { clipboard.setText(AnnotatedString(g.pgnText)) }) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy PGN")
-                            }
-                            IconButton(onClick = { vm.sharePgnFile(context, g.pgnText) }) {
-                                Icon(Icons.Default.Share, contentDescription = "Share PGN File")
-                            }
-                            IconButton(onClick = { vm.deleteArchivedGame(g.id) }) {
-                                Icon(Icons.Default.Delete, contentDescription = "Delete", tint = ShahmatPalette.CrimsonAlert)
+                        } else {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Button(onClick = { vm.launchArchiveGameReview(g) }) {
+                                    Text(if (isAr) "مراجعة" else "Review")
+                                }
+                                OutlinedButton(onClick = { vm.openAnalysisBoard(pgnText = g.pgnText) }) {
+                                    Text(if (isAr) "تحليل" else "Analyze")
+                                }
+                                IconButton(onClick = { clipboard.setText(AnnotatedString(g.pgnText)) }) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy PGN")
+                                }
+                                IconButton(onClick = { vm.sharePgnFile(context, g.pgnText) }) {
+                                    Icon(Icons.Default.Share, contentDescription = "Share PGN")
+                                }
+                                IconButton(onClick = { pendingDeleteGame = g }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Move to Trash", tint = ShahmatPalette.CrimsonAlert)
+                                }
                             }
                         }
                     }
@@ -819,36 +844,58 @@ fun GameArchiveScreen(
         }
     }
 
-    if (showImportModal) {
+    val toDelete = pendingDeleteGame
+    if (toDelete != null) {
         AlertDialog(
-            onDismissRequest = { showImportModal = false },
-            title = { Text(if (isAr) "استيراد PGN أو FEN" else "Import PGN or FEN") },
+            onDismissRequest = { pendingDeleteGame = null },
+            title = { Text(if (isAr) "نقل المباراة إلى المهملات؟" else "Move Match to Trash?") },
+            text = {
+                Text(
+                    if (isAr) "سيتم نقل (${toDelete.whiteName} ضد ${toDelete.blackName}) إلى سلة المحذوفات مع إمكانية استعادتها لاحقًا."
+                    else "${toDelete.whiteName} vs ${toDelete.blackName} will move to Trash and can be restored anytime."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    vm.deleteArchivedGame(toDelete.id)
+                    pendingDeleteGame = null
+                }) { Text(if (isAr) "نقل للمهملات" else "Move to Trash") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteGame = null }) { Text(if (isAr) "إلغاء" else "Cancel") }
+            }
+        )
+    }
+
+    if (showImportPgnDialog) {
+        AlertDialog(
+            onDismissRequest = { showImportPgnDialog = false },
+            title = { Text(if (isAr) "استيراد وحفظ PGN في الأرشيف" else "Import & Save PGN") },
             text = {
                 OutlinedTextField(
-                    value = importText,
-                    onValueChange = { importText = it },
-                    placeholder = { Text("Paste PGN or FEN...") },
-                    minLines = 4,
+                    value = importPgnText,
+                    onValueChange = { importPgnText = it },
+                    placeholder = { Text("Paste standard PGN game...") },
+                    minLines = 5,
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
                 Button(onClick = {
-                    val t = importText.trim()
-                    if (t.contains("/") && t.lines().size == 1) vm.openAnalysisBoard(fen = t)
-                    else if (t.isNotBlank()) vm.openAnalysisBoard(pgnText = t)
-                    showImportModal = false
-                }) { Text(if (isAr) "فتح وتحليل" else "Open & Analyze") }
+                    vm.importPgnIntoArchive(importPgnText)
+                    importPgnText = ""
+                    showImportPgnDialog = false
+                }) { Text(if (isAr) "حفظ وتحليل" else "Import & Open") }
             },
             dismissButton = {
-                TextButton(onClick = { showImportModal = false }) { Text(if (isAr) "إلغاء" else "Cancel") }
+                TextButton(onClick = { showImportPgnDialog = false }) { Text(if (isAr) "إلغاء" else "Cancel") }
             }
         )
     }
 }
 
 /**
- * Screen 14: Board Themes, Piece Sets & Offline Customization Store (15 Boards + Custom RGB + 10 Piece Sets).
+ * Interactive Board & Piece Customization Studio (Part 12: Live Playable Preview, 15 Boards, 10 Piece Sets, Coordinate Styles, Animation Intensity).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -857,17 +904,33 @@ fun ThemesScreen(
     settings: UserSettingsState
 ) {
     val isAr = settings.languageCode == "ar"
-    val clipboard = LocalClipboardManager.current
-    val unlockedSet = remember(settings.unlockedThemesCsv) {
-        settings.unlockedThemesCsv.split(",").filter { it.isNotBlank() }.toSet()
+
+    var previewBoard by remember { mutableStateOf(ChessBoard.standardStartingBoard()) }
+    var prevPreviewBoard by remember { mutableStateOf<ChessBoard?>(null) }
+    var lastPreviewMove by remember { mutableStateOf<Move?>(null) }
+    val sampleClassified = remember(lastPreviewMove) {
+        val mv = lastPreviewMove ?: Move(Square.fromAlgebraic("g1")!!, Square.fromAlgebraic("f3")!!)
+        ClassifiedMove(
+            plyIndex = 0,
+            moveUci = mv.toUci(),
+            moveSan = "Nf3",
+            bestMoveUci = mv.toUci(),
+            bestMoveSan = "Nf3",
+            category = MoveCategory.BEST,
+            winProbBefore = 52.0,
+            winProbAfter = 53.5,
+            winProbLoss = 0.0,
+            evalBeforeWhite = EvalScore(20),
+            evalAfterWhite = EvalScore(32),
+            reasonEn = "Strong developing move.",
+            reasonAr = "نقلة انتشار قوية."
+        )
     }
-    val activeTheme = BoardThemePreset.fromId(settings.boardThemeId)
-    val activePieces = PieceSetStyle.fromId(settings.pieceSetId)
 
     Scaffold(
         topBar = {
             ScreenHeader(
-                title = if (isAr) "تخصيص الرقعة والقطع (متجر محلي • ${settings.totalXp} XP)" else "Themes & Piece Sets (${settings.totalXp} XP)",
+                title = if (isAr) "استوديو تخصيص الرقعة والقطع" else "Board & Piece Studio",
                 isArabic = isAr,
                 onBack = { vm.navigateBack() }
             )
@@ -878,138 +941,148 @@ fun ThemesScreen(
                 .fillMaxSize()
                 .padding(padding),
             contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. Live Interactive Preview Board
             item {
-                InteractiveChessboard(
-                    board = ChessBoard.standardStartingBoard(),
-                    onMoveSelected = {},
-                    interactionEnabled = false,
-                    boardTheme = activeTheme,
-                    customLightSquare = Color(settings.customLightSquareArgb),
-                    customDarkSquare = Color(settings.customDarkSquareArgb),
-                    customWhitePiece = Color(settings.customWhitePieceArgb),
-                    customBlackPiece = Color(settings.customBlackPieceArgb),
-                    pieceSetStyle = activePieces,
-                    pieceScale = settings.pieceScale,
-                    borderDp = settings.borderThicknessDp,
-                    isArabic = isAr
-                )
+                EditorialCard(title = if (isAr) "معاينة تفاعلية حية (حرّك أي قطعة للتجربة)" else "Live Interactive Preview (Move Any Piece)") {
+                    InteractiveChessboard(
+                        board = previewBoard,
+                        previousBoard = prevPreviewBoard,
+                        onMoveSelected = { mv ->
+                            prevPreviewBoard = previewBoard
+                            previewBoard = previewBoard.makeMove(mv)
+                            lastPreviewMove = mv
+                        },
+                        boardTheme = BoardThemePreset.fromId(settings.boardThemeId),
+                        customLightSquare = Color(settings.customLightSquareArgb),
+                        customDarkSquare = Color(settings.customDarkSquareArgb),
+                        customWhitePiece = Color(settings.customWhitePieceArgb),
+                        customBlackPiece = Color(settings.customBlackPieceArgb),
+                        pieceSetStyle = PieceSetStyle.fromId(settings.pieceSetId),
+                        pieceScale = settings.pieceScale,
+                        borderDp = settings.borderThicknessDp,
+                        coordinateStyle = settings.coordinateStyle,
+                        animationSpeedFactor = settings.animationSpeedFactor,
+                        lowEffectsMode = settings.lowEffectsMode,
+                        lastMove = lastPreviewMove,
+                        latestClassification = if (lastPreviewMove != null && settings.showLiveMoveClassification) sampleClassified else null,
+                        colorBlindSafe = settings.colorBlindSafe,
+                        isArabic = isAr
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = {
+                        prevPreviewBoard = null
+                        lastPreviewMove = null
+                        previewBoard = ChessBoard.standardStartingBoard()
+                    }) {
+                        Text(if (isAr) "إعادة ضبط رقعة المعاينة" else "Reset Preview Board")
+                    }
+                }
             }
 
-            // 2. All 15 Board Themes + Offline XP Unlock Store
             item {
-                EditorialCard(title = if (isAr) "ثيمات الرقعة (15 تصميمًا احترافيًا)" else "Board Themes (15 Presets + Store)") {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                EditorialCard(title = if (isAr) "ثيمات الرقعة الفاخرة (15 ثيمًا + ألوان مخصصة)" else "15 Board Themes & Custom Colors") {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         BoardThemePreset.entries.forEach { preset ->
-                            val isUnlocked = preset.xpCost == 0 || preset.name in unlockedSet
                             FilterChip(
                                 selected = settings.boardThemeId == preset.name,
-                                onClick = {
-                                    if (isUnlocked) {
-                                        vm.updateSettings { it.copy(boardThemeId = preset.name) }
-                                    } else if (settings.totalXp >= preset.xpCost) {
-                                        vm.updateSettings {
-                                            it.copy(
-                                                totalXp = it.totalXp - preset.xpCost,
-                                                unlockedThemesCsv = it.unlockedThemesCsv + ",${preset.name}",
-                                                boardThemeId = preset.name
-                                            )
-                                        }
-                                    }
-                                },
-                                leadingIcon = if (!isUnlocked) {
-                                    { Icon(Icons.Default.Lock, contentDescription = null, Modifier.size(14.dp)) }
-                                } else null,
-                                label = {
-                                    val title = if (isAr) preset.titleAr else preset.titleEn
-                                    Text(if (isUnlocked) title else "$title (${preset.xpCost} XP)", fontSize = 12.sp)
-                                }
+                                onClick = { vm.updateSettings { it.copy(boardThemeId = preset.name) } },
+                                label = { Text(if (isAr) preset.titleAr else preset.titleEn, fontSize = 12.sp) }
                             )
                         }
                     }
 
-                    // Custom RGB Color Sliders when CUSTOM_COLORS is selected!
-                    if (activeTheme == BoardThemePreset.CUSTOM_COLORS) {
+                    if (settings.boardThemeId == BoardThemePreset.CUSTOM_COLORS.name) {
                         Spacer(Modifier.height(10.dp))
-                        RgbColorPickerRow(
-                            label = if (isAr) "لون المربعات الفاتحة" else "Light Squares",
-                            currentColor = Color(settings.customLightSquareArgb),
-                            onColorChange = { c -> vm.updateSettings { it.copy(customLightSquareArgb = c.toArgb().toLong() and 0xFFFFFFFFL) } }
-                        )
-                        RgbColorPickerRow(
-                            label = if (isAr) "لون المربعات الداكنة" else "Dark Squares",
-                            currentColor = Color(settings.customDarkSquareArgb),
-                            onColorChange = { c -> vm.updateSettings { it.copy(customDarkSquareArgb = c.toArgb().toLong() and 0xFFFFFFFFL) } }
-                        )
+                        val lr = ((settings.customLightSquareArgb shr 16) and 0xFF).toFloat()
+                        val lg = ((settings.customLightSquareArgb shr 8) and 0xFF).toFloat()
+                        val lb = (settings.customLightSquareArgb and 0xFF).toFloat()
+                        Text(if (isAr) "لون المربعات الفاتحة (RGB)" else "Light Square RGB")
+                        Slider(value = lr, onValueChange = { r ->
+                            val argb = (0xFFL shl 24) or (r.toLong() shl 16) or (lg.toLong() shl 8) or lb.toLong()
+                            vm.updateSettings { it.copy(customLightSquareArgb = argb) }
+                        }, valueRange = 60f..255f)
+
+                        val dr = ((settings.customDarkSquareArgb shr 16) and 0xFF).toFloat()
+                        val dg = ((settings.customDarkSquareArgb shr 8) and 0xFF).toFloat()
+                        val db = (settings.customDarkSquareArgb and 0xFF).toFloat()
+                        Text(if (isAr) "لون المربعات الداكنة (RGB)" else "Dark Square RGB")
+                        Slider(value = dr, onValueChange = { r ->
+                            val argb = (0xFFL shl 24) or (r.toLong() shl 16) or (dg.toLong() shl 8) or db.toLong()
+                            vm.updateSettings { it.copy(customDarkSquareArgb = argb) }
+                        }, valueRange = 20f..200f)
                     }
                 }
             }
 
-            // 3. All 10 Piece Styles
             item {
-                EditorialCard(title = if (isAr) "أطقم القطع (10 أنماط متجهة وثلاثية الأبعاد)" else "Piece Styles (10 Sets)") {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PieceSetStyle.entries.forEach { style ->
+                EditorialCard(title = if (isAr) "أطقم القطع المتجهية عالية الدقة (10 أطقم)" else "10 High-DPI Vector Piece Sets") {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PieceSetStyle.entries.forEach { ps ->
                             FilterChip(
-                                selected = settings.pieceSetId == style.name,
-                                onClick = {
-                                    vm.updateSettings { it.copy(pieceSetId = style.name) }
-                                },
-                                label = {
-                                    val title = if (isAr) style.titleAr else style.titleEn
-                                    Text(title, fontSize = 12.sp)
-                                }
+                                selected = settings.pieceSetId == ps.name,
+                                onClick = { vm.updateSettings { it.copy(pieceSetId = ps.name) } },
+                                label = { Text(if (isAr) ps.titleAr else ps.titleEn, fontSize = 12.sp) }
                             )
                         }
                     }
                 }
             }
 
-            // 4. Piece Scale, Frame Border, Overlays & Theme Pack JSON Export
             item {
-                EditorialCard(title = if (isAr) "الأبعاد والمؤشرات البصرية" else "Scale, Borders & Overlays") {
+                EditorialCard(title = if (isAr) "الإحداثيات، سرعة الحركة والحجم" else "Coordinates, Motion & Proportions") {
+                    Text(if (isAr) "نمط إظهار الإحداثيات (A–H / 1–8):" else "Coordinate Style:", style = MaterialTheme.typography.titleSmall)
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "INSIDE" to (if (isAr) "داخل الزوايا" else "Inside Corners"),
+                            "OUTSIDE" to (if (isAr) "خارج الإطار" else "Outside Gutter"),
+                            "HIDDEN" to (if (isAr) "مخفية" else "Hidden")
+                        ).forEach { (code, lbl) ->
+                            FilterChip(
+                                selected = settings.coordinateStyle == code,
+                                onClick = { vm.updateSettings { it.copy(coordinateStyle = code) } },
+                                label = { Text(lbl, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    Text(if (isAr) "شدة وسرعة الحركة البصرية:" else "Animation Intensity:", style = MaterialTheme.typography.titleSmall)
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            (true to 0.65f) to (if (isAr) "خفيفة" else "Subtle"),
+                            (false to 1.0f) to (if (isAr) "قياسية" else "Standard"),
+                            (false to 1.45f) to (if (isAr) "سريعة" else "Dynamic"),
+                            (true to 0.0f) to (if (isAr) "بدون مؤثرات" else "Off / Battery Saver")
+                        ).forEach { (pair, lbl) ->
+                            val (lowFx, spd) = pair
+                            FilterChip(
+                                selected = settings.lowEffectsMode == lowFx && kotlin.math.abs(settings.animationSpeedFactor - spd) < 0.15f,
+                                onClick = { vm.updateSettings { it.copy(lowEffectsMode = lowFx, animationSpeedFactor = spd) } },
+                                label = { Text(lbl, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
                     Text(if (isAr) "حجم القطع: ${(settings.pieceScale * 100).roundToInt()}%" else "Piece Scale: ${(settings.pieceScale * 100).roundToInt()}%")
                     Slider(
                         value = settings.pieceScale,
                         onValueChange = { v -> vm.updateSettings { it.copy(pieceScale = v) } },
-                        valueRange = 0.68f..1.0f
+                        valueRange = 0.78f..1.14f
                     )
-                    Text(if (isAr) "سمك إطار الرقعة: ${settings.borderThicknessDp.roundToInt()} dp" else "Frame Border: ${settings.borderThicknessDp.roundToInt()} dp")
+
+                    Text(if (isAr) "سُمك إطار الرقعة: ${settings.borderThicknessDp.roundToInt()} dp" else "Board Frame: ${settings.borderThicknessDp.roundToInt()} dp")
                     Slider(
                         value = settings.borderThicknessDp,
                         onValueChange = { v -> vm.updateSettings { it.copy(borderThicknessDp = v) } },
                         valueRange = 0f..14f
                     )
-
-                    SettingToggleRow(if (isAr) "إظهار النقاط القانونية للنقلة" else "Show Legal Move Dots", settings.showLegalMoves) { v ->
-                        vm.updateSettings { it.copy(showLegalMoves = v) }
-                    }
-                    SettingToggleRow(if (isAr) "تمييز آخر نقلة" else "Highlight Last Move", settings.highlightLastMove) { v ->
-                        vm.updateSettings { it.copy(highlightLastMove = v) }
-                    }
-                    SettingToggleRow(if (isAr) "تمييز المربعات المهددة" else "Show Threatened Squares", settings.showThreatSquares) { v ->
-                        vm.updateSettings { it.copy(showThreatSquares = v) }
-                    }
-                    SettingToggleRow(if (isAr) "إظهار شريط التقييم الجانبي" else "Show Live Evaluation Bar", settings.showEvalBar) { v ->
-                        vm.updateSettings { it.copy(showEvalBar = v) }
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedButton(onClick = {
-                        val pack = ExportableThemePack(
-                            name = "SHAHMAT Custom Pack",
-                            lightSquareArgb = settings.customLightSquareArgb,
-                            darkSquareArgb = settings.customDarkSquareArgb,
-                            whitePieceArgb = settings.customWhitePieceArgb,
-                            blackPieceArgb = settings.customBlackPieceArgb,
-                            pieceSetId = settings.pieceSetId
-                        )
-                        clipboard.setText(AnnotatedString(Json.encodeToString(pack)))
-                    }) {
-                        Text(if (isAr) "تصدير حزمة الثيم (JSON)" else "Export Theme Pack JSON")
-                    }
                 }
             }
         }
@@ -1017,21 +1090,38 @@ fun ThemesScreen(
 }
 
 /**
- * Screen 15: Comprehensive Settings, Engine Hardware Arbiter, Offline Models, Privacy & OSS Licenses.
+ * Comprehensive Settings, Accessibility, Local Model Import & Optional Syzygy Endgame Tablebase Manager.
  */
 @Composable
 fun SettingsScreen(
     vm: ShahmatMainViewModel,
-    settings: UserSettingsState,
-    onPickGgufModel: () -> Unit,
-    onPickBigNnue: () -> Unit
+    settings: UserSettingsState
 ) {
     val isAr = settings.languageCode == "ar"
+    val context = LocalContext.current
+
+    val ggufPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) vm.importLocalModelFile(context, uri, isGgufModel = true)
+    }
+
+    val nnuePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) vm.importLocalModelFile(context, uri, isGgufModel = false)
+    }
+
+    val syzygyPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) vm.importLocalSyzygyFiles(context, uris)
+    }
 
     Scaffold(
         topBar = {
             ScreenHeader(
-                title = if (isAr) "الإعدادات والنظام المحلي" else "Settings & Local Engine",
+                title = if (isAr) "الإعدادات المتقدمة والملفات المحلية" else "Settings, Accessibility & Offline Files",
                 isArabic = isAr,
                 onBack = { vm.navigateBack() }
             )
@@ -1042,11 +1132,10 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .padding(padding),
             contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. Language, UI Theme & Accessibility
             item {
-                EditorialCard(title = if (isAr) "اللغة والمظهر وإمكانية الوصول" else "Language, Theme & Accessibility") {
+                EditorialCard(title = if (isAr) "اللغة والمظهر وسهولة الوصول" else "Language, Theme & Accessibility") {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = settings.languageCode == "ar",
@@ -1060,94 +1149,192 @@ fun SettingsScreen(
                         )
                     }
                     Spacer(Modifier.height(8.dp))
-                    SettingToggleRow(if (isAr) "المظهر الداكن الفاخر (Dark Mode)" else "Luxury Dark Mode", settings.darkTheme) { v ->
-                        vm.updateSettings { it.copy(darkTheme = v) }
-                    }
-                    SettingToggleRow(if (isAr) "وضع التباين العالي (High Contrast)" else "High Contrast Mode", settings.highContrast) { v ->
-                        vm.updateSettings { it.copy(highContrast = v) }
-                    }
-                    SettingToggleRow(if (isAr) "ألوان آمنة لعمى الألوان" else "Color-Blind Safe Palette", settings.colorBlindSafe) { v ->
-                        vm.updateSettings { it.copy(colorBlindSafe = v) }
-                    }
-                    Text(if (isAr) "حجم الخط: ${(settings.fontScale * 100).roundToInt()}%" else "Font Scale: ${(settings.fontScale * 100).roundToInt()}%")
-                    Slider(
-                        value = settings.fontScale,
-                        onValueChange = { v -> vm.updateSettings { it.copy(fontScale = v) } },
-                        valueRange = 0.85f..1.25f
-                    )
-                }
-            }
-
-            // 2. Audio, Vibration, Animations & Live Classification
-            item {
-                EditorialCard(title = if (isAr) "الصوتيات والاهتزاز وتصنيف النقلات" else "Audio, Haptics & Move Classification") {
-                    SettingToggleRow(if (isAr) "تفعيل المؤثرات الصوتية المحلية (12 صوتًا)" else "Offline Sound Effects (12 Cues)", settings.soundEnabled) { v ->
-                        vm.updateSettings { it.copy(soundEnabled = v) }
-                    }
-                    Text(if (isAr) "مستوى الصوت: ${(settings.soundVolume * 100).roundToInt()}%" else "Sound Volume: ${(settings.soundVolume * 100).roundToInt()}%")
-                    Slider(
-                        value = settings.soundVolume,
-                        onValueChange = { v -> vm.updateSettings { it.copy(soundVolume = v) } },
-                        valueRange = 0f..1f
-                    )
-                    SettingToggleRow(if (isAr) "الاهتزاز اللمسي عند النقلات" else "Haptic Vibration", settings.vibrationEnabled) { v ->
-                        vm.updateSettings { it.copy(vibrationEnabled = v) }
-                    }
-                    SettingToggleRow(if (isAr) "تصنيف النقلات الحي في كل الأوضاع (Brilliant..Blunder)" else "Live Move Classification in All Modes", settings.showLiveMoveClassification) { v ->
-                        vm.updateSettings { it.copy(showLiveMoveClassification = v) }
-                    }
-                    SettingToggleRow(if (isAr) "وضع المؤثرات المنخفضة للأجهزة الضعيفة" else "Low-Effects / Reduced Motion Mode", settings.lowEffectsMode) { v ->
-                        vm.updateSettings { it.copy(lowEffectsMode = v, animationSpeedFactor = if (v) 0f else 1f) }
-                    }
-                }
-            }
-
-            // 3. Stockfish 17 Hardware Resource Arbiter + Local GGUF / Big NNUE Import
-            item {
-                EditorialCard(title = if (isAr) "أداء المحرك والنماذج الذكية المحلية" else "Engine Performance & Local AI Models") {
-                    PerformanceProfile.entries.forEach { prof ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
-                            selected = settings.performanceProfile == prof.name,
-                            onClick = { vm.updateSettings { it.copy(performanceProfile = prof.name) } },
-                            label = { Text(if (isAr) prof.titleAr else prof.titleEn) }
+                            selected = settings.darkTheme && !settings.highContrast,
+                            onClick = { vm.updateSettings { it.copy(darkTheme = true, highContrast = false) } },
+                            label = { Text(if (isAr) "ليلي فاخر" else "Obsidian Dark") }
+                        )
+                        FilterChip(
+                            selected = !settings.darkTheme && !settings.highContrast,
+                            onClick = { vm.updateSettings { it.copy(darkTheme = false, highContrast = false) } },
+                            label = { Text(if (isAr) "نهاري عاجي" else "Ivory Light") }
+                        )
+                        FilterChip(
+                            selected = settings.highContrast,
+                            onClick = { vm.updateSettings { it.copy(darkTheme = true, highContrast = true) } },
+                            label = { Text(if (isAr) "تباين عالٍ" else "High Contrast") }
                         )
                     }
                     Spacer(Modifier.height(8.dp))
-                    Text("Stockfish Threads: ${settings.engineThreads} • Hash: ${settings.engineHashMb} MB")
+                    Text(if (isAr) "تكبير الخطوط: ${(settings.fontScale * 100).roundToInt()}%" else "Font Scale: ${(settings.fontScale * 100).roundToInt()}%")
+                    Slider(
+                        value = settings.fontScale,
+                        onValueChange = { v -> vm.updateSettings { it.copy(fontScale = v) } },
+                        valueRange = 0.85f..1.30f
+                    )
+
+                    SettingToggleRow(
+                        label = if (isAr) "ألوان آمنة لعمى الألوان (Okabe-Ito)" else "Color-Blind Safe Palette (Okabe-Ito)",
+                        checked = settings.colorBlindSafe,
+                        onChange = { vm.updateSettings { s -> s.copy(colorBlindSafe = it) } }
+                    )
+                    SettingToggleRow(
+                        label = if (isAr) "إظهار شريط القطع المأسورة وفارق المادة" else "Show Captured Pieces & Material Advantage",
+                        checked = settings.showCapturedPieces,
+                        onChange = { vm.updateSettings { s -> s.copy(showCapturedPieces = it) } }
+                    )
+                }
+            }
+
+            item {
+                EditorialCard(title = if (isAr) "المؤثرات الصوتية ومساعدات اللعب" else "Audio, Haptics & Gameplay") {
+                    SettingToggleRow(
+                        label = if (isAr) "المؤثرات الصوتية الأصلية للشطرنج" else "Synthesized Chess Sound Effects",
+                        checked = settings.soundEnabled,
+                        onChange = { vm.updateSettings { s -> s.copy(soundEnabled = it) } }
+                    )
+                    SettingToggleRow(
+                        label = if (isAr) "الاهتزاز اللمسي (Haptics)" else "Tactile Haptics",
+                        checked = settings.vibrationEnabled,
+                        onChange = { vm.updateSettings { s -> s.copy(vibrationEnabled = it) } }
+                    )
+                    SettingToggleRow(
+                        label = if (isAr) "النطق الصوتي المحلي للمدرب (Android TTS)" else "Offline Voice Coach (Android TTS)",
+                        checked = settings.voiceCoachEnabled,
+                        onChange = { vm.updateSettings { s -> s.copy(voiceCoachEnabled = it) } }
+                    )
+                    SettingToggleRow(
+                        label = if (isAr) "إظهار مؤشرات النقلات القانونية" else "Show Legal Move Dots",
+                        checked = settings.showLegalMoves,
+                        onChange = { vm.updateSettings { s -> s.copy(showLegalMoves = it) } }
+                    )
+                    SettingToggleRow(
+                        label = if (isAr) "إظهار شريط التقييم الحي" else "Show Live Evaluation Bar",
+                        checked = settings.showEvalBar,
+                        onChange = { vm.updateSettings { s -> s.copy(showEvalBar = it) } }
+                    )
+                    SettingToggleRow(
+                        label = if (isAr) "إظهار شارة تصنيف النقلة على الرقعة" else "Show On-Board Classification Badge",
+                        checked = settings.showLiveMoveClassification,
+                        onChange = { vm.updateSettings { s -> s.copy(showLiveMoveClassification = it) } }
+                    )
+                }
+            }
+
+            item {
+                EditorialCard(title = if (isAr) "محرك Stockfish 17 وموازن الموارد" else "Stockfish 17 NNUE & Hardware Arbiter") {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        PerformanceProfile.entries.forEach { pf ->
+                            FilterChip(
+                                selected = settings.performanceProfile == pf.name,
+                                onClick = { vm.updateSettings { it.copy(performanceProfile = pf.name) } },
+                                label = { Text(if (isAr) pf.titleAr else pf.titleEn, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(if (isAr) "عدد خيوط المعالج (Threads): ${settings.engineThreads}" else "Engine Threads: ${settings.engineThreads}")
                     Slider(
                         value = settings.engineThreads.toFloat(),
                         onValueChange = { v -> vm.updateSettings { it.copy(engineThreads = v.roundToInt()) } },
                         valueRange = 1f..4f
                     )
+
+                    Text(if (isAr) "ذاكرة جدول الهاش (Hash MB): ${settings.engineHashMb}" else "Engine Hash Table (MB): ${settings.engineHashMb}")
                     Slider(
                         value = settings.engineHashMb.toFloat(),
                         onValueChange = { v -> vm.updateSettings { it.copy(engineHashMb = v.roundToInt()) } },
                         valueRange = 16f..128f
                     )
+                }
+            }
 
-                    Spacer(Modifier.height(8.dp))
+            // Optional Syzygy Endgame Tablebase (.rtbw / .rtbz) Offline Import (Part 13.5)
+            item {
+                EditorialCard(
+                    title = if (isAr) "قواعد نهايات Syzygy الاختيارية (.rtbw / .rtbz)"
+                    else "Optional Syzygy Endgame Tablebases (.rtbw / .rtbz)"
+                ) {
                     Text(
                         text = if (isAr) {
-                            "استيراد اختياري من ذاكرة الهاتف (بدون إنترنت): يمكنك استيراد ملف نموذج لغوي `.gguf` لتعزيز صياغة المدرب عبر `llama.cpp` المدمج، أو شبكة `.nnue` الكبرى."
+                            "استورد ملفات Syzygy لـ 3–5 قطع (.rtbw / .rtbz) من ذاكرة جهازك للحصول على تقييمات نهايات مثالية فورية دون إنترنت."
                         } else {
-                            "Optional Offline Import from Device Storage: Load a quantized `.gguf` LLM into the bundled `llama.cpp` JNI runtime, or a full-size `.nnue` network."
+                            "Import local 3–5 piece Syzygy tablebase files (.rtbw / .rtbz) from device storage for instant mathematically perfect endgame probing."
                         },
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Spacer(Modifier.height(8.dp))
+                    if (settings.localSyzygyPath.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Active Syzygy Path: ${settings.localSyzygyPath}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ShahmatPalette.EmeraldAccent
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onPickGgufModel, modifier = Modifier.weight(1f)) {
-                            Text(if (isAr) "استيراد ملف .gguf" else "Load Local .gguf")
+                        OutlinedButton(
+                            onClick = { syzygyPicker.launch(arrayOf("*/*")) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isAr) "استيراد Syzygy" else "Import .rtbw/.rtbz")
                         }
-                        OutlinedButton(onClick = onPickBigNnue, modifier = Modifier.weight(1f)) {
-                            Text(if (isAr) "استيراد ملف .nnue" else "Load Big .nnue")
+                        if (settings.localSyzygyPath.isNotBlank()) {
+                            OutlinedButton(onClick = { vm.clearLocalSyzygyFiles(context) }) {
+                                Text(if (isAr) "مسح" else "Clear")
+                            }
                         }
                     }
                 }
             }
 
-            // 4. Privacy & Offline Guarantee + Open Source Licenses Navigation
+            // Optional Local GGUF / NNUE Import + Honest Heuristic Scorer Disclosure
+            item {
+                EditorialCard(
+                    title = if (isAr) "مُصنّف المفاهيم المحلي واستيراد GGUF / NNUE"
+                    else "Heuristic Concept Scorer & Optional GGUF / NNUE"
+                ) {
+                    Text(
+                        text = if (isAr) {
+                            "الحالة المدمجة: مُقيّم المفاهيم الرقمي المدمج (INT8 Heuristic Concept Scorer: ${NativeLocalAiBridge.isLoaded}) + قواعد الشطرنج المؤكدة 100%"
+                        } else {
+                            "Embedded Status: Native INT8 Heuristic Concept Scorer (JNI: ${NativeLocalAiBridge.isLoaded}) + Grounded Stockfish Coach"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ShahmatPalette.EmeraldAccent
+                    )
+                    if (settings.localGgufModelPath.isNotBlank()) {
+                        Text("Local GGUF: ${settings.localGgufModelPath}", style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (settings.localBigNnuePath.isNotBlank()) {
+                        Text("Custom NNUE: ${settings.localBigNnuePath}", style = MaterialTheme.typography.labelSmall)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { ggufPicker.launch(arrayOf("*/*")) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (isAr) "استيراد .gguf" else "Import .gguf")
+                        }
+                        OutlinedButton(
+                            onClick = { nnuePicker.launch(arrayOf("*/*")) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (isAr) "استيراد .nnue" else "Import .nnue")
+                        }
+                    }
+                }
+            }
+
+            // Offline Privacy Guarantee & Open-Source Attribution Links
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
@@ -1156,13 +1343,13 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.Default.Shield, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
-                        Text(if (isAr) "ضمان عدم الاتصال والخصوصية" else "Offline & Privacy")
+                        Text(if (isAr) "ضمان الخصوصية" else "Offline Privacy")
                     }
                     OutlinedButton(
                         onClick = { vm.navigateTo(AppScreenRoute.LICENSES) },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text(if (isAr) "التراخيص مفتوحة المصدر (GPLv3)" else "Open Source Licenses")
+                        Text(if (isAr) "التراخيص المفتوحة" else "Licenses")
                     }
                 }
             }
@@ -1171,12 +1358,21 @@ fun SettingsScreen(
 }
 
 @Composable
-fun PrivacyOfflineScreen(vm: ShahmatMainViewModel, isArabic: Boolean) {
+fun OfflineInfoScreen(
+    vm: ShahmatMainViewModel,
+    isLicenses: Boolean,
+    settings: UserSettingsState
+) {
+    val isAr = settings.languageCode == "ar"
     Scaffold(
         topBar = {
             ScreenHeader(
-                title = if (isArabic) "ضمان الخصوصية والعمل دون إنترنت 100%" else "100% Offline & Privacy Guarantee",
-                isArabic = isArabic,
+                title = if (isLicenses) {
+                    if (isAr) "التراخيص مفتوحة المصدر" else "Open-Source Licenses"
+                } else {
+                    if (isAr) "ضمان العمل دون إنترنت والخصوصية" else "Offline & Privacy Guarantee"
+                },
+                isArabic = isAr,
                 onBack = { vm.navigateBack() }
             )
         }
@@ -1185,29 +1381,43 @@ fun PrivacyOfflineScreen(vm: ShahmatMainViewModel, isArabic: Boolean) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            item {
-                EditorialCard(title = if (isArabic) "انعدام صلاحية الإنترنت نهائيًا" else "Zero Network Permission") {
-                    Text(
-                        text = if (isArabic) {
-                            "تم بناء شهمات (SHAHMAT) بدون صلاحية android.permission.INTERNET في ملف البيان (AndroidManifest.xml). لا يمكن للتطبيق تقنيًا إرسال أي حزمة بيانات خارج جهازك تحت أي ظرف."
-                        } else {
-                            "SHAHMAT strictly omits android.permission.INTERNET from AndroidManifest.xml. The Android OS kernel prevents this application from opening any network socket."
-                        }
-                    )
+            if (!isLicenses) {
+                item {
+                    EditorialCard(title = if (isAr) "100% بدون إنترنت • صفر تتبع" else "100% Offline • Zero Telemetry") {
+                        Text(
+                            text = if (isAr) {
+                                "• تمت إزالة صلاحيتي INTERNET وACCESS_NETWORK_STATE من ملف AndroidManifest بشكل صريح.\n" +
+                                    "• لا توجد أي خوادم خارجية أو تحليلات سحابية أو حسابات مطلوبة.\n" +
+                                    "• تُحفظ جميع المباريات والبطولات والملفات الشخصية محليًا في قاعدة بيانات Room SQLite على جهازك فقط."
+                            } else {
+                                "• Both android.permission.INTERNET and ACCESS_NETWORK_STATE are explicitly stripped from AndroidManifest.xml.\n" +
+                                    "• Zero network SDKs, zero analytics trackers, zero cloud accounts.\n" +
+                                    "• All matches, tournaments, profiles, and annotations remain strictly in your local Room SQLite database."
+                            },
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                    }
                 }
-            }
-            item {
-                EditorialCard(title = if (isArabic) "التخزين والذكاء الاصطناعي المحلي" else "On-Device Storage & Local AI") {
-                    Text(
-                        text = if (isArabic) {
-                            "• لا توجد حسابات سحابية أو تسجيل دخول.\n• لا توجد إعلانات أو تتبع تحليلات (No Firebase / No Analytics).\n• يعمل محرك Stockfish 17 NNUE والمدرب الذكي الهجين وقاعدة الـ 1500 لغز والـ 3865 افتتاحية محليًا بالكامل على معالج هاتفك."
-                        } else {
-                            "• No accounts, cloud sync, ads, or analytics SDKs.\n• Stockfish 17 NNUE, Hybrid AI Coach, 1,500 verified puzzles, and 3,865 ECO openings execute 100% locally on your device CPU."
-                        }
-                    )
+            } else {
+                item {
+                    EditorialCard(title = "Stockfish 17 NNUE — GPLv3") {
+                        Text(
+                            "SHAHMAT bundles official Stockfish 17 C++17 source and NNUE weights under the GNU General Public License v3.0 (GPL-3.0-or-later). Full source code is provided in this repository.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
+                item {
+                    EditorialCard(title = "Open Chess Datasets — CC0 Public Domain") {
+                        Text(
+                            "• 1,500 verified tactical puzzles curated from Lichess Open Puzzle Database (CC0 1.0 Universal).\n" +
+                                "• 3,865 ECO opening lines curated from Lichess chess-openings dataset (CC0 1.0 Universal).",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
                 }
             }
         }
@@ -1215,57 +1425,11 @@ fun PrivacyOfflineScreen(vm: ShahmatMainViewModel, isArabic: Boolean) {
 }
 
 @Composable
-fun OpenSourceLicensesScreen(vm: ShahmatMainViewModel, isArabic: Boolean) {
-    Scaffold(
-        topBar = {
-            ScreenHeader(
-                title = if (isArabic) "التراخيص مفتوحة المصدر وحقوق الملكية" else "Open Source Licenses & Attribution",
-                isArabic = isArabic,
-                onBack = { vm.navigateBack() }
-            )
-        }
-    ) { padding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            item {
-                EditorialCard(title = "Stockfish 17 Chess Engine + NNUE — GNU GPL v3.0") {
-                    Text(
-                        text = "SHAHMAT incorporates Stockfish 17 (official tag sf_17, https://github.com/official-stockfish/Stockfish) and network nn-37f18f62d772.nnue, licensed under the GNU General Public License v3.0 (GPL-3.0-or-later). In full compliance with GPLv3, the complete corresponding source code of SHAHMAT and all JNI/CMake build scripts are distributed under GPL-3.0-or-later."
-                    )
-                }
-            }
-            item {
-                EditorialCard(title = "llama.cpp On-Device Inference Runtime — MIT License") {
-                    Text(
-                        text = "Local GGUF neural coach runtime powered by ggml-org/llama.cpp (Copyright (c) Georgi Gerganov and contributors), licensed under the MIT License."
-                    )
-                }
-            }
-            item {
-                EditorialCard(title = "Puzzles & ECO Opening Datasets — CC0 1.0 Public Domain") {
-                    Text(
-                        text = "Offline tactical puzzles curated from the Lichess Open Puzzle Database (https://database.lichess.org/#puzzles) and ECO classification data derived from lichess-org/chess-openings, both dedicated to the public domain under Creative Commons CC0 1.0 Universal."
-                    )
-                }
-            }
-            item {
-                EditorialCard(title = "Android Jetpack, Kotlin & Material 3 — Apache License 2.0") {
-                    Text(
-                        text = "Jetpack Compose, Room SQLite, DataStore, AndroidX, and Kotlinx libraries are licensed under the Apache License, Version 2.0."
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SettingToggleRow(label: String, checked: Boolean, onChanged: (Boolean) -> Unit) {
+private fun SettingToggleRow(
+    label: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1273,26 +1437,7 @@ private fun SettingToggleRow(label: String, checked: Boolean, onChanged: (Boolea
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-        Switch(checked = checked, onCheckedChange = onChanged)
-    }
-}
-
-@Composable
-private fun RgbColorPickerRow(label: String, currentColor: Color, onColorChange: (Color) -> Unit) {
-    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-        Text(label, style = MaterialTheme.typography.labelMedium)
-        Slider(
-            value = currentColor.red,
-            onValueChange = { r -> onColorChange(Color(r, currentColor.green, currentColor.blue, 1f)) }
-        )
-        Slider(
-            value = currentColor.green,
-            onValueChange = { g -> onColorChange(Color(currentColor.red, g, currentColor.blue, 1f)) }
-        )
-        Slider(
-            value = currentColor.blue,
-            onValueChange = { b -> onColorChange(Color(currentColor.red, currentColor.green, b, 1f)) }
-        )
+        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onChange)
     }
 }

@@ -3,7 +3,8 @@ package com.shahmat.chess
 import kotlinx.serialization.Serializable
 
 /**
- * All 20 Required Game Modes (Section 6).
+ * Complete SHAHMAT Game Modes Catalog:
+ * Includes Dedicated Classic Chess Mode (Part 7) + All 20 Specialized Modes.
  */
 @Serializable
 enum class GameModeType(
@@ -12,6 +13,11 @@ enum class GameModeType(
     val subtitleEn: String,
     val subtitleAr: String
 ) {
+    CLASSIC_CHESS(
+        "Classic Chess", "الشطرنج الكلاسيكي الرسمي",
+        "Standard FIDE chess vs Stockfish or Local 2-Player with Classical & Custom clocks",
+        "شطرنج FIDE القياسي ضد المحرك أو لاعبين محليين بأزمنة كلاسيكية ومفتوحة"
+    ),
     PLAY_VS_COMPUTER(
         "Play vs Computer", "اللعب ضد الكمبيوتر",
         "Calibrated 100–3200 Elo bots with 10 distinct styles",
@@ -19,8 +25,8 @@ enum class GameModeType(
     ),
     LOCAL_2_PLAYERS(
         "Local 2 Players", "لاعبان على نفس الهاتف",
-        "Pass-and-play with independent clocks & board auto-rotate",
-        "تنافس مباشر على جهاز واحد مع ساعة مستقلة وتدوير الرقعة"
+        "Over-the-board pass-and-play with smooth 180° auto-rotate & dual clocks",
+        "تنافس مباشر وجهاً لوجه مع تدوير سلس 180° وساعة مستقلة"
     ),
     AI_COACH_MODE(
         "AI Coach Mode", "المدرب الذكي AI Coach",
@@ -29,8 +35,8 @@ enum class GameModeType(
     ),
     RATED_PRACTICE(
         "Rated Practice", "مباريات التقييم المحلي",
-        "Official local Elo assessment against calibrated bots",
-        "اختبر مستواك الحقيقي واحصل على تصنيف محلي موثق"
+        "Structured local Elo assessment against calibrated bots",
+        "اختبر مستواك العملي واحصل على تقييم محلي تقديري"
     ),
     PUZZLE_MODE(
         "Puzzle Mode", "حل الألغاز التكتيكية",
@@ -100,7 +106,7 @@ enum class GameModeType(
     TIME_CHALLENGE(
         "Time Challenge", "تحديات الساعة والوقت",
         "Bullet, Blitz, Rapid, Classical, Increment & Delay controls",
-        "مباريات Bullet وBlitz وRapid مع إضافات زمنية وتأخير احترافي"
+        "مباريات Bullet وBlitz وRapid وClassical مع إضافات وتأخير"
     ),
     ANALYSIS_PRACTICE(
         "Analysis Practice", "تدريب تقييم المواقف",
@@ -137,10 +143,21 @@ data class TimeControlConfig(
 
     companion object {
         val UNLIMITED = TimeControlConfig("∞", TimeControlCategory.UNLIMITED, 0, 0, 0, 0)
+
+        val CLASSICAL_PRESETS = listOf(
+            TimeControlConfig("30+0", TimeControlCategory.CLASSICAL, 1800, 1800, 0, 0),
+            TimeControlConfig("30+20", TimeControlCategory.CLASSICAL, 1800, 1800, 20, 0),
+            TimeControlConfig("60+0", TimeControlCategory.CLASSICAL, 3600, 3600, 0, 0),
+            TimeControlConfig("90+30", TimeControlCategory.CLASSICAL, 5400, 5400, 30, 0),
+            TimeControlConfig("120+0", TimeControlCategory.CLASSICAL, 7200, 7200, 0, 0),
+            UNLIMITED
+        )
+
         val PRESETS = listOf(
             UNLIMITED,
             TimeControlConfig("1+0", TimeControlCategory.BULLET, 60, 60, 0, 0),
             TimeControlConfig("1+1", TimeControlCategory.BULLET, 60, 60, 1, 0),
+            TimeControlConfig("2+1", TimeControlCategory.BULLET, 120, 120, 1, 0),
             TimeControlConfig("3+0", TimeControlCategory.BLITZ, 180, 180, 0, 0),
             TimeControlConfig("3+2", TimeControlCategory.BLITZ, 180, 180, 2, 0),
             TimeControlConfig("5+0", TimeControlCategory.BLITZ, 300, 300, 0, 0),
@@ -148,8 +165,38 @@ data class TimeControlConfig(
             TimeControlConfig("10+0", TimeControlCategory.RAPID, 600, 600, 0, 0),
             TimeControlConfig("10+5", TimeControlCategory.RAPID, 600, 600, 5, 0),
             TimeControlConfig("15+10", TimeControlCategory.RAPID, 900, 900, 10, 0),
-            TimeControlConfig("30+0", TimeControlCategory.CLASSICAL, 1800, 1800, 0, 0)
+            TimeControlConfig("30+0", TimeControlCategory.CLASSICAL, 1800, 1800, 0, 0),
+            TimeControlConfig("60+0", TimeControlCategory.CLASSICAL, 3600, 3600, 0, 0),
+            TimeControlConfig("90+30", TimeControlCategory.CLASSICAL, 5400, 5400, 30, 0),
+            TimeControlConfig("120+0", TimeControlCategory.CLASSICAL, 7200, 7200, 0, 0)
         )
+
+        fun buildCustom(
+            minutesWhite: Int,
+            minutesBlack: Int = minutesWhite,
+            incrementSeconds: Int = 0,
+            delaySeconds: Int = 0,
+            isClassicalCustom: Boolean = false
+        ): TimeControlConfig {
+            val secW = (minutesWhite.coerceIn(1, 240)) * 60
+            val secB = (minutesBlack.coerceIn(1, 240)) * 60
+            val inc = incrementSeconds.coerceIn(0, 180)
+            val dly = delaySeconds.coerceIn(0, 60)
+            val cat = when {
+                isClassicalCustom || minutesWhite >= 30 -> TimeControlCategory.CLASSICAL
+                else -> TimeControlCategory.CUSTOM
+            }
+            val baseLabel = if (minutesWhite == minutesBlack) "$minutesWhite+$inc" else "${minutesWhite}v${minutesBlack}+$inc"
+            val fullLabel = if (dly > 0) "$baseLabel (d$dly)" else baseLabel
+            return TimeControlConfig(
+                label = fullLabel,
+                category = cat,
+                initialSecondsWhite = secW,
+                initialSecondsBlack = secB,
+                incrementSeconds = inc,
+                delaySeconds = dly
+            )
+        }
     }
 }
 
@@ -165,6 +212,8 @@ enum class AppScreenRoute {
     PUZZLES,
     OPENINGS,
     TRAINING,
+    TOURNAMENTS,
+    STANDALONE_CLOCK,
     PROFILE,
     ARCHIVE,
     THEMES,

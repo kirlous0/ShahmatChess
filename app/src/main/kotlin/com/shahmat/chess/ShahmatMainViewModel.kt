@@ -3,6 +3,8 @@ package com.shahmat.chess
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.compose.ui.graphics.Color
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -26,6 +28,10 @@ import com.shahmat.chess.database.ActiveGameCheckpointEntity
 import com.shahmat.chess.database.CoachMistakeMemoryEntity
 import com.shahmat.chess.database.DailyActivityEntity
 import com.shahmat.chess.database.FavoriteOpeningEntity
+import com.shahmat.chess.database.LocalPlayerProfileEntity
+import com.shahmat.chess.database.OfflineTournamentEntity
+import com.shahmat.chess.database.PuzzleHistoryEntity
+import com.shahmat.chess.database.SavedAnalysisPositionEntity
 import com.shahmat.chess.database.SavedGameEntity
 import com.shahmat.chess.database.UserSettingsState
 import com.shahmat.chess.engine.BotConfig
@@ -58,12 +64,17 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.time.LocalDate
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
+private fun monotonicMillis(): Long = System.nanoTime() / 1_000_000L
+
 data class ActiveMatchState(
+    val matchSessionId: Long = 1L,
     val mode: GameModeType = GameModeType.PLAY_VS_COMPUTER,
+    val isTwoPlayerSubMode: Boolean = false,
     val initialFen: String = ChessBoard.START_FEN,
     val boardHistory: List<ChessBoard> = listOf(ChessBoard.standardStartingBoard()),
     val moveHistory: List<Move> = emptyList(),
@@ -72,8 +83,15 @@ data class ActiveMatchState(
     val moveTimeSpentMs: List<Long> = emptyList(),
     val classifications: Map<Int, ClassifiedMove> = emptyMap(),
     val playerColor: PieceColor = PieceColor.WHITE,
+    val whitePlayerName: String = "",
+    val blackPlayerName: String = "",
+    val whiteProfileId: Long? = null,
+    val blackProfileId: Long? = null,
     val isBoardFlipped: Boolean = false,
     val autoFlipTwoPlayer: Boolean = false,
+    val passAndPlayHandoff: Boolean = false,
+    val awaitingPassAndPlayHandoff: Boolean = false,
+    val isFullscreenBoard: Boolean = false,
     val botConfig: BotConfig = BotConfig(),
     val timeControl: TimeControlConfig = TimeControlConfig.UNLIMITED,
     val whiteRemainingMs: Long = 600_000L,
@@ -84,7 +102,7 @@ data class ActiveMatchState(
     val liveEvalWhite: EvalScore = EvalScore(centipawns = 20),
     val isBotThinking: Boolean = false,
     val latestCoachFeedback: CoachFeedback? = null,
-    val coachChatMessages: List<Pair<String, String>> = emptyList(), // (sender, message)
+    val coachChatMessages: List<Pair<String, String>> = emptyList(),
     val activeArrows: List<BoardArrow> = emptyList(),
     val whatIfSandboxActive: Boolean = false,
     val preSandboxHistorySnapshot: List<ChessBoard>? = null,
@@ -93,9 +111,14 @@ data class ActiveMatchState(
     val survivalStage: Int = 1,
     val activeOpeningDrill: EcoOpeningEntry? = null,
     val activeEndgameDrill: EndgameDrill? = null,
+    val activeTournamentId: Long? = null,
+    val activeTournamentMatchId: String? = null,
     val statusBannerMessage: String? = null
 ) {
+    val isTwoPlayerMatch: Boolean
+        get() = mode == GameModeType.LOCAL_2_PLAYERS || isTwoPlayerSubMode
     val currentBoard: ChessBoard get() = boardHistory.last()
+    val previousBoard: ChessBoard? get() = boardHistory.getOrNull(boardHistory.lastIndex - 1)
     val lastMove: Move? get() = moveHistory.lastOrNull()
     val effectiveTermination: GameTermination
         get() = manualTermination ?: currentBoard.gameTermination()
@@ -106,8 +129,9 @@ data class PuzzleSessionState(
     val selectedCategory: PuzzleCategory? = null,
     val currentPuzzle: ChessPuzzle? = null,
     val board: ChessBoard = ChessBoard.standardStartingBoard(),
+    val previousBoard: ChessBoard? = null,
     val lastOpponentMove: Move? = null,
-    val nextExpectedMoveIdx: Int = 1, // moves[0] = setup, moves[1] = player first move
+    val nextExpectedMoveIdx: Int = 1,
     val solved: Boolean = false,
     val failed: Boolean = false,
     val hintStage: Int = 0,
@@ -125,18 +149,28 @@ data class AnalysisBoardState(
     val moveHistory: List<Move> = emptyList(),
     val sanHistory: List<String> = emptyList(),
     val cursorIndex: Int = 0,
-    val targetDepth: Int = 15,
+    val isFlipped: Boolean = false,
+    val targetDepth: Int = 16,
     val multiPv: Int = 3,
     val engineResult: EngineAnalysisResult? = null,
     val isAnalyzing: Boolean = false,
+    val userHighlightedSquares: Set<Square> = emptySet(),
+    val userArrows: List<BoardArrow> = emptyList(),
+    val moveComments: Map<Int, String> = emptyMap(),
+    val savedVariations: List<Pair<String, List<String>>> = emptyList(),
     val generatedPuzzleBanner: String? = null
 ) {
-    val viewedBoard: ChessBoard get() = boardHistory.getOrElse(cursorIndex.coerceIn(0, boardHistory.lastIndex)) { boardHistory.last() }
+    val viewedBoard: ChessBoard
+        get() = boardHistory.getOrElse(cursorIndex.coerceIn(0, boardHistory.lastIndex)) { boardHistory.last() }
+    val previousViewedBoard: ChessBoard?
+        get() = if (cursorIndex > 0) boardHistory.getOrNull(cursorIndex - 1) else null
+    val viewedLastMove: Move?
+        get() = if (cursorIndex > 0) moveHistory.getOrNull(cursorIndex - 1) else null
 }
 
 data class BoardEditorState(
     val squares: List<Piece?> = List(64) { idx -> ChessBoard.standardStartingBoard().pieceAt(Square(idx)) },
-    val selectedBrush: Piece? = Piece(PieceColor.WHITE, PieceType.QUEEN), // null = eraser
+    val selectedBrush: Piece? = Piece(PieceColor.WHITE, PieceType.QUEEN),
     val sideToMove: PieceColor = PieceColor.WHITE,
     val whiteCastleK: Boolean = true,
     val whiteCastleQ: Boolean = true,
@@ -150,11 +184,15 @@ class ShahmatMainViewModel(
 ) : ViewModel() {
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val sessionCounter = AtomicLong(1L)
 
     val settings: StateFlow<UserSettingsState> = container.settingsRepository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, UserSettingsState())
 
     val archivedGames = container.dao.observeAllGames()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val trashedGames = container.dao.observeTrashGames()
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     val activeCheckpoint = container.dao.observeActiveCheckpoint()
@@ -167,6 +205,18 @@ class ShahmatMainViewModel(
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     val dailyActivities = container.dao.observeDailyActivity()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val localProfiles = container.dao.observeLocalProfiles()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val tournaments = container.dao.observeTournaments()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val savedAnalysisPositions = container.dao.observeSavedPositions()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val puzzleHistory = container.dao.observePuzzleHistory()
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     private val _currentRoute = MutableStateFlow(AppScreenRoute.SPLASH)
@@ -182,6 +232,9 @@ class ShahmatMainViewModel(
 
     private val _analysisState = MutableStateFlow(AnalysisBoardState())
     val analysisState: StateFlow<AnalysisBoardState> = _analysisState.asStateFlow()
+
+    private val _standaloneClock = MutableStateFlow(StandaloneClockState())
+    val standaloneClock: StateFlow<StandaloneClockState> = _standaloneClock.asStateFlow()
 
     private val _reviewReport = MutableStateFlow<FullGameReviewReport?>(null)
     val reviewReport: StateFlow<FullGameReviewReport?> = _reviewReport.asStateFlow()
@@ -202,22 +255,50 @@ class ShahmatMainViewModel(
     val openingContinuations: StateFlow<List<OpeningContinuationStat>> = _openingContinuations.asStateFlow()
 
     private var clockJob: Job? = null
+    private var standaloneClockJob: Job? = null
     private var botMoveJob: Job? = null
     private var analysisStreamJob: Job? = null
     private var puzzleRushTimerJob: Job? = null
-    private var turnStartedEpochMs: Long = System.currentTimeMillis()
+    private var turnStartedMonoMs: Long = monotonicMillis()
     private var lowTimeAlertFiredWhite = false
     private var lowTimeAlertFiredBlack = false
 
     init {
         viewModelScope.launch {
             val s = container.settingsRepository.settingsFlow.first()
+
+            // Seed default Local Player Profiles so 1P & 2P modes always have clean profile options
+            val existingProfiles = container.dao.getLocalProfiles()
+            if (existingProfiles.isEmpty()) {
+                val p1Id = container.dao.upsertLocalProfile(
+                    LocalPlayerProfileEntity(
+                        name = s.playerName,
+                        avatarSymbol = "♔",
+                        localEstimatedElo = s.playerRatedElo,
+                        puzzleRating = s.puzzleRating,
+                        totalXp = s.totalXp
+                    )
+                )
+                container.dao.upsertLocalProfile(
+                    LocalPlayerProfileEntity(
+                        name = if (s.languageCode == "ar") "اللاعب الثاني" else "Player 2",
+                        avatarSymbol = "♚",
+                        localEstimatedElo = 1200,
+                        puzzleRating = 1200,
+                        totalXp = 0
+                    )
+                )
+                container.settingsRepository.update { it.copy(activeProfileId = p1Id) }
+            }
+
             val profile = runCatching { PerformanceProfile.valueOf(s.performanceProfile) }
                 .getOrDefault(PerformanceProfile.BALANCED)
             val budget = container.resourceArbiter.computeBudget(profile)
             container.engineService.ensureInitialized(
                 threads = s.engineThreads.coerceAtMost(budget.engineThreads.coerceAtLeast(1)),
-                hashMb = s.engineHashMb
+                hashMb = s.engineHashMb,
+                customBigNetPath = s.localBigNnuePath.takeIf { it.isNotBlank() },
+                syzygyPath = s.localSyzygyPath.takeIf { it.isNotBlank() }
             )
             if (s.localGgufModelPath.isNotBlank() && File(s.localGgufModelPath).exists()) {
                 container.localAiRuntime.loadLocalGgufModel(s.localGgufModelPath)
@@ -225,7 +306,7 @@ class ShahmatMainViewModel(
             _openingsList.value = container.openingRepository.getAllOpenings()
             _openingTraps.value = container.openingRepository.getFamousTraps()
             _openingContinuations.value = container.openingRepository.getContinuations(emptyList())
-            delay(850)
+            delay(750)
             _currentRoute.value = if (s.onboardingDone) AppScreenRoute.HOME else AppScreenRoute.ONBOARDING
         }
     }
@@ -238,6 +319,7 @@ class ShahmatMainViewModel(
         }
         if (route != AppScreenRoute.ANALYSIS) {
             analysisStreamJob?.cancel()
+            container.engineService.stopCurrentSearch()
         }
         _currentRoute.value = route
     }
@@ -246,6 +328,7 @@ class ShahmatMainViewModel(
         val prev = backStack.removeLastOrNull() ?: return false
         if (_currentRoute.value == AppScreenRoute.ANALYSIS) {
             analysisStreamJob?.cancel()
+            container.engineService.stopCurrentSearch()
         }
         _currentRoute.value = prev
         return true
@@ -258,13 +341,62 @@ class ShahmatMainViewModel(
             container.engineService.configureResources(
                 threads = latest.engineThreads,
                 hashMb = latest.engineHashMb,
-                customBigNetPath = latest.localBigNnuePath.takeIf { it.isNotBlank() }
+                customBigNetPath = latest.localBigNnuePath.takeIf { it.isNotBlank() },
+                syzygyPath = latest.localSyzygyPath.takeIf { it.isNotBlank() }
             )
         }
     }
 
     // ========================================================================
-    // GAME START, BOT PLAY, CLOCKS, LIVE CLASSIFICATION & AUTO-SAVE CHECKPOINT
+    // MULTIPLE LOCAL PLAYER PROFILES (Part 13.2)
+    // ========================================================================
+
+    fun saveLocalProfile(
+        id: Long = 0L,
+        name: String,
+        avatarSymbol: String = "♔"
+    ) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val existing = if (id > 0L) container.dao.getLocalProfileById(id) else null
+            val savedId = container.dao.upsertLocalProfile(
+                (existing ?: LocalPlayerProfileEntity(name = name.trim())).copy(
+                    name = name.trim(),
+                    avatarSymbol = avatarSymbol
+                )
+            )
+            if (settings.value.activeProfileId == savedId) {
+                updateSettings { it.copy(playerName = name.trim()) }
+            }
+        }
+    }
+
+    fun selectActiveLocalProfile(profile: LocalPlayerProfileEntity) {
+        updateSettings {
+            it.copy(
+                activeProfileId = profile.id,
+                playerName = profile.name,
+                playerRatedElo = profile.localEstimatedElo,
+                puzzleRating = profile.puzzleRating,
+                totalXp = profile.totalXp
+            )
+        }
+    }
+
+    fun deleteLocalProfile(id: Long) {
+        viewModelScope.launch {
+            val all = container.dao.getLocalProfiles()
+            if (all.size <= 1) return@launch // Keep at least 1 local profile
+            container.dao.deleteLocalProfile(id)
+            val rem = container.dao.getLocalProfiles()
+            if (settings.value.activeProfileId == id && rem.isNotEmpty()) {
+                selectActiveLocalProfile(rem.first())
+            }
+        }
+    }
+
+    // ========================================================================
+    // GAME START, CLASSIC CHESS, OVER-THE-BOARD 2P, REMATCH & CHECKPOINTS
     // ========================================================================
 
     fun startNewMatch(
@@ -276,13 +408,26 @@ class ShahmatMainViewModel(
         handicap: HandicapType = HandicapType.NONE,
         chess960Id: Int? = null,
         blindfoldMode: BlindfoldVisibility = BlindfoldVisibility.VISIBLE,
-        autoFlip2P: Boolean = false,
+        autoFlip2P: Boolean = true,
+        passAndPlayHandoff: Boolean = settings.value.passAndPlayHandoff,
+        isTwoPlayerSubMode: Boolean = false,
+        whitePlayerName: String = "",
+        blackPlayerName: String = "",
+        whiteProfileId: Long? = null,
+        blackProfileId: Long? = null,
         survivalStage: Int = 1,
         openingDrill: EcoOpeningEntry? = null,
-        endgameDrill: EndgameDrill? = null
+        endgameDrill: EndgameDrill? = null,
+        tournamentId: Long? = null,
+        tournamentMatchId: String? = null
     ) {
         botMoveJob?.cancel()
         clockJob?.cancel()
+
+        val newSessionId = sessionCounter.incrementAndGet()
+        val s = settings.value
+        val isAr = s.languageCode == "ar"
+        val effectiveTwoPlayer = (mode == GameModeType.LOCAL_2_PLAYERS || isTwoPlayerSubMode)
 
         val startBoard = when {
             mode == GameModeType.CHESS960 -> ChessBoard.chess960Board(chess960Id ?: Random.nextInt(960))
@@ -296,28 +441,67 @@ class ShahmatMainViewModel(
         val effectiveBot = if (mode == GameModeType.SURVIVAL_AGAINST_BOTS) {
             botConfig.copy(
                 targetElo = (400 + (survivalStage - 1) * 250).coerceAtMost(3100),
-                botNameEn = "Survival Boss #$survivalStage",
+                botNameEn = "Survival Challenger #$survivalStage",
                 botNameAr = "خصم المرحلة #$survivalStage"
             )
         } else botConfig
+
+        val profiles = localProfiles.value
+        val resolvedWhiteProfile = whiteProfileId ?: if (effectiveTwoPlayer || playerColor == PieceColor.WHITE) {
+            s.activeProfileId
+        } else null
+        val resolvedBlackProfile = blackProfileId ?: if (effectiveTwoPlayer) {
+            profiles.firstOrNull { it.id != resolvedWhiteProfile }?.id
+        } else if (playerColor == PieceColor.BLACK) {
+            s.activeProfileId
+        } else null
+
+        val resolvedWhiteName = when {
+            whitePlayerName.isNotBlank() -> whitePlayerName
+            effectiveTwoPlayer -> profiles.firstOrNull { it.id == resolvedWhiteProfile }?.name
+                ?: s.playerName.ifBlank { if (isAr) "اللاعب الأبيض" else "White Player" }
+            playerColor == PieceColor.WHITE -> s.playerName
+            else -> "${effectiveBot.botNameEn} (${effectiveBot.targetElo})"
+        }
+
+        val resolvedBlackName = when {
+            blackPlayerName.isNotBlank() -> blackPlayerName
+            effectiveTwoPlayer -> profiles.firstOrNull { it.id == resolvedBlackProfile }?.name
+                ?: (if (isAr) "اللاعب الثاني" else "Player 2")
+            playerColor == PieceColor.BLACK -> s.playerName
+            else -> "${effectiveBot.botNameEn} (${effectiveBot.targetElo})"
+        }
 
         val whiteMs = timeControl.initialSecondsWhite * 1000L
         val blackMs = timeControl.initialSecondsBlack * 1000L
         lowTimeAlertFiredWhite = false
         lowTimeAlertFiredBlack = false
-        turnStartedEpochMs = System.currentTimeMillis()
+        turnStartedMonoMs = monotonicMillis()
 
         val initialBlindfold = if (mode == GameModeType.BLINDFOLD_CHESS && blindfoldMode == BlindfoldVisibility.VISIBLE) {
             BlindfoldVisibility.SILHOUETTES_ONLY
         } else blindfoldMode
 
+        val initialFlipped = if (effectiveTwoPlayer) {
+            autoFlip2P && startBoard.sideToMove == PieceColor.BLACK
+        } else {
+            playerColor == PieceColor.BLACK
+        }
+
         _matchState.value = ActiveMatchState(
+            matchSessionId = newSessionId,
             mode = mode,
+            isTwoPlayerSubMode = isTwoPlayerSubMode,
             initialFen = startBoard.toFen(),
             boardHistory = listOf(startBoard),
             playerColor = playerColor,
-            isBoardFlipped = (playerColor == PieceColor.BLACK && mode != GameModeType.LOCAL_2_PLAYERS),
+            whitePlayerName = resolvedWhiteName,
+            blackPlayerName = resolvedBlackName,
+            whiteProfileId = resolvedWhiteProfile,
+            blackProfileId = resolvedBlackProfile,
+            isBoardFlipped = initialFlipped,
             autoFlipTwoPlayer = autoFlip2P,
+            passAndPlayHandoff = effectiveTwoPlayer && passAndPlayHandoff,
             botConfig = effectiveBot,
             timeControl = timeControl,
             whiteRemainingMs = whiteMs,
@@ -326,7 +510,9 @@ class ShahmatMainViewModel(
             blindfoldMode = initialBlindfold,
             survivalStage = survivalStage,
             activeOpeningDrill = openingDrill,
-            activeEndgameDrill = endgameDrill
+            activeEndgameDrill = endgameDrill,
+            activeTournamentId = tournamentId,
+            activeTournamentMatchId = tournamentMatchId
         )
 
         playSfx(ChessSoundEffect.GAME_START)
@@ -344,6 +530,37 @@ class ShahmatMainViewModel(
         triggerBotMoveIfBotTurn()
     }
 
+    /**
+     * Rematch with consistent preservation of mode, time control, 2P profiles/orientation, and optional color swap (Bug K).
+     */
+    fun rematchCurrentGame(swapColors: Boolean = true) {
+        val st = _matchState.value
+        val nextColor = if (!st.isTwoPlayerMatch && swapColors) st.playerColor.opposite else st.playerColor
+        val nextWhiteName = if (st.isTwoPlayerMatch && swapColors) st.blackPlayerName else st.whitePlayerName
+        val nextBlackName = if (st.isTwoPlayerMatch && swapColors) st.whitePlayerName else st.blackPlayerName
+        val nextWhiteProf = if (st.isTwoPlayerMatch && swapColors) st.blackProfileId else st.whiteProfileId
+        val nextBlackProf = if (st.isTwoPlayerMatch && swapColors) st.whiteProfileId else st.blackProfileId
+
+        startNewMatch(
+            mode = st.mode,
+            playerColor = nextColor,
+            botConfig = st.botConfig,
+            timeControl = st.timeControl,
+            customFen = if (st.mode in setOf(GameModeType.CUSTOM_POSITION, GameModeType.CONTINUE_FROM_POSITION)) st.initialFen else null,
+            blindfoldMode = st.blindfoldMode,
+            autoFlip2P = st.autoFlipTwoPlayer,
+            passAndPlayHandoff = st.passAndPlayHandoff,
+            isTwoPlayerSubMode = st.isTwoPlayerSubMode,
+            whitePlayerName = if (st.isTwoPlayerMatch) nextWhiteName else "",
+            blackPlayerName = if (st.isTwoPlayerMatch) nextBlackName else "",
+            whiteProfileId = nextWhiteProf,
+            blackProfileId = nextBlackProf,
+            survivalStage = st.survivalStage,
+            openingDrill = st.activeOpeningDrill,
+            endgameDrill = st.activeEndgameDrill
+        )
+    }
+
     fun resumeFromCheckpoint() {
         viewModelScope.launch {
             val cp = container.dao.getActiveCheckpoint() ?: return@launch
@@ -351,6 +568,7 @@ class ShahmatMainViewModel(
             val initBoard = runCatching { ChessBoard.fromFen(cp.initialFen, cp.isChess960) }
                 .getOrDefault(ChessBoard.standardStartingBoard())
             val uciList = cp.uciMovesCsv.split(",").filter { it.isNotBlank() }
+            val moveTimes = cp.moveTimesMsCsv.split(",").mapNotNull { it.toLongOrNull() }
             val boards = mutableListOf(initBoard)
             val moves = mutableListOf<Move>()
             val sans = mutableListOf<String>()
@@ -367,30 +585,53 @@ class ShahmatMainViewModel(
             }.getOrDefault(emptyMap())
             val pColor = if (cp.playerColor == "BLACK") PieceColor.BLACK else PieceColor.WHITE
             val personality = runCatching { BotPersonality.valueOf(cp.botPersonality) }.getOrDefault(BotPersonality.HUMAN_LIKE_OPPONENT)
+
+            val tcCat = runCatching { TimeControlCategory.valueOf(cp.timeControlCategory) }
+                .getOrDefault(if (cp.useClock) TimeControlCategory.RAPID else TimeControlCategory.UNLIMITED)
             val tc = if (cp.useClock) {
+                val initW = if (cp.initialSecondsWhite > 0) cp.initialSecondsWhite else (cp.whiteRemainingMs / 1000L).toInt().coerceAtLeast(60)
+                val initB = if (cp.initialSecondsBlack > 0) cp.initialSecondsBlack else (cp.blackRemainingMs / 1000L).toInt().coerceAtLeast(60)
                 TimeControlConfig(
-                    label = "Saved",
-                    category = TimeControlCategory.RAPID,
-                    initialSecondsWhite = (cp.whiteRemainingMs / 1000L).toInt().coerceAtLeast(1),
-                    initialSecondsBlack = (cp.blackRemainingMs / 1000L).toInt().coerceAtLeast(1),
+                    label = cp.timeControlLabel.ifBlank { "${initW / 60}+${cp.incrementMs / 1000}" },
+                    category = tcCat,
+                    initialSecondsWhite = initW,
+                    initialSecondsBlack = initB,
                     incrementSeconds = (cp.incrementMs / 1000L).toInt(),
                     delaySeconds = (cp.delayMs / 1000L).toInt()
                 )
             } else TimeControlConfig.UNLIMITED
 
+            val effective2P = (mode == GameModeType.LOCAL_2_PLAYERS || cp.isTwoPlayerSubMode)
+            val restoredFlipped = if (effective2P && cp.autoFlipTwoPlayer) {
+                boards.last().sideToMove == PieceColor.BLACK
+            } else {
+                cp.isBoardFlipped || (!effective2P && pColor == PieceColor.BLACK)
+            }
+
+            turnStartedMonoMs = monotonicMillis()
             _matchState.value = ActiveMatchState(
+                matchSessionId = sessionCounter.incrementAndGet(),
                 mode = mode,
+                isTwoPlayerSubMode = cp.isTwoPlayerSubMode,
                 initialFen = cp.initialFen,
                 boardHistory = boards,
                 moveHistory = moves,
                 sanHistory = sans,
+                moveTimeSpentMs = moveTimes,
                 classifications = classMap,
                 playerColor = pColor,
-                isBoardFlipped = (pColor == PieceColor.BLACK && mode != GameModeType.LOCAL_2_PLAYERS),
+                whitePlayerName = cp.whitePlayerName,
+                blackPlayerName = cp.blackPlayerName,
+                whiteProfileId = cp.whiteProfileId,
+                blackProfileId = cp.blackProfileId,
+                isBoardFlipped = restoredFlipped,
+                autoFlipTwoPlayer = cp.autoFlipTwoPlayer,
+                passAndPlayHandoff = cp.passAndPlayHandoff,
                 botConfig = BotConfig(cp.botElo, personality, cp.botThinkTimeMs),
                 timeControl = tc,
                 whiteRemainingMs = cp.whiteRemainingMs,
                 blackRemainingMs = cp.blackRemainingMs,
+                currentTurnDelayRemMs = tc.delaySeconds * 1000L,
                 survivalStage = cp.survivalStage
             )
             if (tc.isTimed) startMatchClockLoop()
@@ -399,18 +640,27 @@ class ShahmatMainViewModel(
         }
     }
 
+    /**
+     * Monotonic high-precision match clock loop (Fixes Bug H — immune to wall-clock jumps,
+     * and pauses cleanly during Pass-and-Play handoff or What-If sandbox).
+     */
     private fun startMatchClockLoop() {
         clockJob?.cancel()
         clockJob = viewModelScope.launch {
-            var lastTick = System.currentTimeMillis()
+            var lastTickMono = monotonicMillis()
             while (isActive) {
                 delay(100L)
-                val now = System.currentTimeMillis()
-                val elapsed = (now - lastTick).coerceIn(0L, 500L)
-                lastTick = now
+                val nowMono = monotonicMillis()
+                val elapsed = (nowMono - lastTickMono).coerceIn(0L, 500L)
+                lastTickMono = nowMono
 
                 val st = _matchState.value
-                if (!st.timeControl.isTimed || st.isPaused || st.effectiveTermination.isGameOver || st.whatIfSandboxActive) {
+                if (!st.timeControl.isTimed ||
+                    st.isPaused ||
+                    st.awaitingPassAndPlayHandoff ||
+                    st.effectiveTermination.isGameOver ||
+                    st.whatIfSandboxActive
+                ) {
                     continue
                 }
                 if (st.currentTurnDelayRemMs > 0L) {
@@ -446,12 +696,41 @@ class ShahmatMainViewModel(
         }
     }
 
+    fun dismissPassAndPlayHandoff() {
+        turnStartedMonoMs = monotonicMillis()
+        _matchState.update { it.copy(awaitingPassAndPlayHandoff = false) }
+    }
+
+    fun setAutoFlipTwoPlayer(enabled: Boolean) {
+        _matchState.update { st ->
+            val nextFlipped = if (st.isTwoPlayerMatch && enabled) {
+                st.currentBoard.sideToMove == PieceColor.BLACK
+            } else st.isBoardFlipped
+            st.copy(autoFlipTwoPlayer = enabled, isBoardFlipped = nextFlipped)
+        }
+        viewModelScope.launch { persistCheckpoint() }
+    }
+
+    fun setPassAndPlayHandoff(enabled: Boolean) {
+        _matchState.update {
+            it.copy(
+                passAndPlayHandoff = enabled,
+                awaitingPassAndPlayHandoff = if (!enabled) false else it.awaitingPassAndPlayHandoff
+            )
+        }
+        updateSettings { it.copy(passAndPlayHandoff = enabled) }
+        viewModelScope.launch { persistCheckpoint() }
+    }
+
+    fun toggleFullscreenBoard() {
+        _matchState.update { it.copy(isFullscreenBoard = !it.isFullscreenBoard) }
+    }
+
     fun onUserBoardMove(move: Move) {
         val st = _matchState.value
-        if (st.effectiveTermination.isGameOver || st.isPaused || st.isBotThinking) return
-        if (!st.whatIfSandboxActive && isBotControlledSide(st.mode, st.currentBoard.sideToMove, st.playerColor)) return
+        if (st.effectiveTermination.isGameOver || st.isPaused || st.isBotThinking || st.awaitingPassAndPlayHandoff) return
+        if (!st.whatIfSandboxActive && isBotControlledSide(st, st.currentBoard.sideToMove)) return
 
-        // Opening Training verification: guide the player if they deviate from the chosen ECO line!
         val drillOp = st.activeOpeningDrill
         if (drillOp != null && !st.whatIfSandboxActive && st.moveHistory.size < drillOp.sanMoves.size) {
             val expectedSan = drillOp.sanMoves[st.moveHistory.size].trimEnd('+', '#')
@@ -472,48 +751,54 @@ class ShahmatMainViewModel(
             }
         }
 
-        executeCommittedMove(move)
+        executeCommittedMove(move, clearRedoStack = true, triggerBotAfter = true)
     }
 
-    private fun executeCommittedMove(move: Move) {
+    private fun executeCommittedMove(
+        move: Move,
+        clearRedoStack: Boolean = true,
+        triggerBotAfter: Boolean = true
+    ) {
         val st = _matchState.value
+        val sessionId = st.matchSessionId
         val boardBefore = st.currentBoard
         val isCapture = boardBefore.pieceAt(move.to) != null || move.isEnPassant
         val san = SanPgnCodec.moveToSan(boardBefore, move)
         val boardAfter = runCatching { boardBefore.makeMove(move) }.getOrElse { return }
         val plyIndex = st.moveHistory.size
 
-        val now = System.currentTimeMillis()
-        val spentMs = (now - turnStartedEpochMs).coerceAtLeast(50L)
-        turnStartedEpochMs = now
+        val nowMono = monotonicMillis()
+        val spentMs = (nowMono - turnStartedMonoMs).coerceAtLeast(50L)
+        turnStartedMonoMs = nowMono
 
         val incMs = st.timeControl.incrementSeconds * 1000L
         val nextW = if (st.timeControl.isTimed && boardBefore.sideToMove == PieceColor.WHITE) st.whiteRemainingMs + incMs else st.whiteRemainingMs
         val nextB = if (st.timeControl.isTimed && boardBefore.sideToMove == PieceColor.BLACK) st.blackRemainingMs + incMs else st.blackRemainingMs
 
-        val nextFlipped = if (st.mode == GameModeType.LOCAL_2_PLAYERS && st.autoFlipTwoPlayer) {
+        val nextFlipped = if (st.isTwoPlayerMatch && st.autoFlipTwoPlayer) {
             boardAfter.sideToMove == PieceColor.BLACK
         } else st.isBoardFlipped
 
         val term = boardAfter.gameTermination()
+        val showHandoff = st.isTwoPlayerMatch && st.passAndPlayHandoff && !term.isGameOver && !st.whatIfSandboxActive
 
         _matchState.update {
             it.copy(
                 boardHistory = it.boardHistory + boardAfter,
                 moveHistory = it.moveHistory + move,
                 sanHistory = it.sanHistory + san,
-                redoStack = emptyList(),
+                redoStack = if (clearRedoStack) emptyList() else it.redoStack,
                 moveTimeSpentMs = it.moveTimeSpentMs + spentMs,
                 whiteRemainingMs = nextW,
                 blackRemainingMs = nextB,
                 currentTurnDelayRemMs = it.timeControl.delaySeconds * 1000L,
                 isBoardFlipped = nextFlipped,
+                awaitingPassAndPlayHandoff = showHandoff,
                 activeArrows = emptyList(),
                 statusBannerMessage = null
             )
         }
 
-        // Immediate acoustic feedback
         when {
             term == GameTermination.CHECKMATE_WHITE_WINS || term == GameTermination.CHECKMATE_BLACK_WINS -> playSfx(ChessSoundEffect.CHECKMATE)
             boardAfter.isInCheck() -> playSfx(ChessSoundEffect.CHECK)
@@ -525,18 +810,33 @@ class ShahmatMainViewModel(
 
         if (term.isGameOver && !st.whatIfSandboxActive) {
             onMatchTerminated(term)
+        } else if (!st.whatIfSandboxActive) {
+            viewModelScope.launch { persistCheckpoint() }
+            if (triggerBotAfter) {
+                triggerBotMoveIfBotTurn()
+            }
         }
 
-        // Asynchronous Live Move Classification + Coach Commentary + Checkpoint Save
+        // Session-guarded Asynchronous Live Move Classification & Coach Commentary (Fixes Bug I)
         viewModelScope.launch {
             val s = settings.value
-            val updatedSans = _matchState.value.sanHistory
+            val sansAtMove = _matchState.value.sanHistory.take(plyIndex + 1)
             if (s.showLiveMoveClassification || st.mode == GameModeType.AI_COACH_MODE || st.whatIfSandboxActive) {
                 val depthBudget = if (s.lowEffectsMode || s.performanceProfile == "LOW_POWER") 6 else 8
                 val anaBefore = container.engineService.analyzeFixed(boardBefore.toFen(), depth = depthBudget, multiPv = 2, isChess960 = boardBefore.isChess960)
                 val anaAfter = container.engineService.analyzeFixed(boardAfter.toFen(), depth = depthBudget, multiPv = 2, isChess960 = boardAfter.isChess960)
-                val isBook = !boardBefore.isChess960 && container.openingRepository.isBookPrefix(updatedSans)
-                val prevClass = _matchState.value.classifications[plyIndex - 1]
+
+                // Verify session & ply are still current (not undone or replaced!)
+                val checkSt = _matchState.value
+                if (checkSt.matchSessionId != sessionId ||
+                    checkSt.moveHistory.size <= plyIndex ||
+                    checkSt.moveHistory[plyIndex] != move
+                ) {
+                    return@launch
+                }
+
+                val isBook = !boardBefore.isChess960 && container.openingRepository.isBookPrefix(sansAtMove)
+                val prevClass = checkSt.classifications[plyIndex - 1]
                 val prevBlunder = prevClass?.category in setOf(MoveCategory.BLUNDER, MoveCategory.MISTAKE)
 
                 val classified = MoveClassifier.classifyMove(
@@ -556,14 +856,20 @@ class ShahmatMainViewModel(
 
                 val evalWhite = classified.evalAfterWhite
                 _matchState.update { curSt ->
-                    curSt.copy(
-                        classifications = curSt.classifications + (plyIndex to classified),
-                        liveEvalWhite = evalWhite
-                    )
+                    if (curSt.matchSessionId != sessionId ||
+                        curSt.moveHistory.size <= plyIndex ||
+                        curSt.moveHistory[plyIndex] != move
+                    ) {
+                        curSt
+                    } else {
+                        curSt.copy(
+                            classifications = curSt.classifications + (plyIndex to classified),
+                            liveEvalWhite = if (plyIndex == curSt.moveHistory.lastIndex) evalWhite else curSt.liveEvalWhite
+                        )
+                    }
                 }
 
-                // Generate Coach Feedback when player moved (or in What-If sandbox / Coach mode)
-                val wasPlayerMove = (boardBefore.sideToMove == st.playerColor) || st.mode == GameModeType.LOCAL_2_PLAYERS || st.whatIfSandboxActive
+                val wasPlayerMove = (boardBefore.sideToMove == st.playerColor) || st.isTwoPlayerMatch || st.whatIfSandboxActive
                 if (wasPlayerMove && (st.mode == GameModeType.AI_COACH_MODE || st.whatIfSandboxActive || classified.category in setOf(MoveCategory.BLUNDER, MoveCategory.BRILLIANT, MoveCategory.MISS))) {
                     val coachLevel = runCatching { CoachExplanationLevel.valueOf(s.coachLevel) }.getOrDefault(CoachExplanationLevel.INTERMEDIATE)
                     val perfProfile = runCatching { PerformanceProfile.valueOf(s.performanceProfile) }.getOrDefault(PerformanceProfile.BALANCED)
@@ -579,9 +885,10 @@ class ShahmatMainViewModel(
                         performanceProfile = perfProfile,
                         isArabic = isAr
                     )
-                    _matchState.update { it.copy(latestCoachFeedback = feedback) }
+                    _matchState.update { curSt ->
+                        if (curSt.matchSessionId == sessionId) curSt.copy(latestCoachFeedback = feedback) else curSt
+                    }
 
-                    // Speak commentary aloud if Voice Coach is enabled!
                     if (s.voiceCoachEnabled && (st.mode == GameModeType.AI_COACH_MODE || _currentRoute.value == AppScreenRoute.AI_COACH)) {
                         container.voiceCoach.speak(
                             text = if (isAr) feedback.explanationAr else feedback.explanationEn,
@@ -590,8 +897,7 @@ class ShahmatMainViewModel(
                         )
                     }
 
-                    // Remember player's recurring mistakes in local Room DB!
-                    if (classified.category in setOf(MoveCategory.INACCURACY, MoveCategory.MISTAKE, MoveCategory.BLUNDER, MoveCategory.MISS)) {
+                    if (!st.isTwoPlayerMatch && classified.category in setOf(MoveCategory.INACCURACY, MoveCategory.MISTAKE, MoveCategory.BLUNDER, MoveCategory.MISS)) {
                         val key = feedback.primaryConcept.name
                         val existing = container.dao.getMistakeByKey(key)
                         container.dao.upsertMistakeMemory(
@@ -604,33 +910,32 @@ class ShahmatMainViewModel(
                     }
                 }
             }
-
-            if (!st.whatIfSandboxActive && !term.isGameOver) {
-                persistCheckpoint()
-                triggerBotMoveIfBotTurn()
-            }
         }
     }
 
-    private fun isBotControlledSide(mode: GameModeType, side: PieceColor, playerColor: PieceColor): Boolean {
-        if (mode == GameModeType.LOCAL_2_PLAYERS || mode == GameModeType.CUSTOM_POSITION) return false
-        return side != playerColor
+    private fun isBotControlledSide(state: ActiveMatchState, side: PieceColor): Boolean {
+        if (state.isTwoPlayerMatch || state.mode == GameModeType.CUSTOM_POSITION) return false
+        return side != state.playerColor
     }
 
     private fun triggerBotMoveIfBotTurn() {
         val st = _matchState.value
         if (st.effectiveTermination.isGameOver || st.whatIfSandboxActive) return
-        if (!isBotControlledSide(st.mode, st.currentBoard.sideToMove, st.playerColor)) return
+        if (!isBotControlledSide(st, st.currentBoard.sideToMove)) return
 
+        val expectedSession = st.matchSessionId
         botMoveJob?.cancel()
         botMoveJob = viewModelScope.launch {
             _matchState.update { it.copy(isBotThinking = true) }
-            delay(180L) // Natural pacing so player sees own move settle
+            delay(200L)
 
             val latestSt = _matchState.value
+            if (latestSt.matchSessionId != expectedSession || latestSt.effectiveTermination.isGameOver) {
+                _matchState.update { it.copy(isBotThinking = false) }
+                return@launch
+            }
             val board = latestSt.currentBoard
 
-            // In Opening Training, bot strictly plays the chosen opening's book reply while inside the book!
             val drillOp = latestSt.activeOpeningDrill
             if (drillOp != null && latestSt.moveHistory.size < drillOp.sanMoves.size) {
                 val bookReplySan = drillOp.sanMoves[latestSt.moveHistory.size]
@@ -668,7 +973,7 @@ class ShahmatMainViewModel(
                 adaptiveEloOffset = adaptiveOffset
             )
             _matchState.update { it.copy(isBotThinking = false) }
-            if (chosen != null) {
+            if (chosen != null && _matchState.value.matchSessionId == expectedSession) {
                 executeCommittedMove(chosen)
             }
         }
@@ -677,15 +982,24 @@ class ShahmatMainViewModel(
     private fun onMatchTerminated(termination: GameTermination) {
         clockJob?.cancel()
         botMoveJob?.cancel()
-        _matchState.update { it.copy(manualTermination = termination, isBotThinking = false) }
+        _matchState.update {
+            it.copy(
+                manualTermination = termination,
+                isBotThinking = false,
+                awaitingPassAndPlayHandoff = false
+            )
+        }
 
         val st = _matchState.value
-        val playerWon = (termination.pgnResult() == "1-0" && st.playerColor == PieceColor.WHITE) ||
-            (termination.pgnResult() == "0-1" && st.playerColor == PieceColor.BLACK)
-        val isDraw = termination.pgnResult() == "1/2-1/2"
+        val resultPgn = termination.pgnResult()
+        val isDraw = resultPgn == "1/2-1/2"
+        val playerWon = !st.isTwoPlayerMatch && (
+            (resultPgn == "1-0" && st.playerColor == PieceColor.WHITE) ||
+                (resultPgn == "0-1" && st.playerColor == PieceColor.BLACK)
+            )
 
         when {
-            st.mode == GameModeType.LOCAL_2_PLAYERS -> playSfx(if (isDraw) ChessSoundEffect.DRAW else ChessSoundEffect.VICTORY)
+            st.isTwoPlayerMatch -> playSfx(if (isDraw) ChessSoundEffect.DRAW else ChessSoundEffect.VICTORY)
             playerWon -> playSfx(ChessSoundEffect.VICTORY)
             isDraw -> playSfx(ChessSoundEffect.DRAW)
             else -> playSfx(ChessSoundEffect.DEFEAT)
@@ -693,47 +1007,102 @@ class ShahmatMainViewModel(
 
         viewModelScope.launch {
             container.dao.clearActiveCheckpoint()
-            saveFinishedMatchToArchive(_matchState.value, termination)
+            val archivedId = saveFinishedMatchToArchive(_matchState.value, termination)
 
-            // Update Rated Practice / Adaptive Bot / Daily Activity stats
-            val s = settings.value
-            val scoreActual = if (playerWon) 1.0 else if (isDraw) 0.5 else 0.0
-            val oppElo = st.botConfig.targetElo
-            val expected = 1.0 / (1.0 + 10.0.pow((oppElo - s.playerRatedElo) / 400.0))
-            val kFactor = if (st.mode == GameModeType.RATED_PRACTICE) 32 else 14
-            val newRatedElo = if (st.mode != GameModeType.LOCAL_2_PLAYERS) {
-                (s.playerRatedElo + kFactor * (scoreActual - expected)).roundToInt().coerceIn(100, 3100)
-            } else s.playerRatedElo
-
-            val adaptiveDelta = if (st.botConfig.personality == BotPersonality.ADAPTIVE_OPPONENT) {
-                if (playerWon) 45 else if (isDraw) 5 else -35
-            } else 0
-            val xpGain = if (playerWon) 35 else if (isDraw) 20 else 10
-
-            updateSettings {
-                it.copy(
-                    playerRatedElo = newRatedElo,
-                    adaptiveBotOffset = (it.adaptiveBotOffset + adaptiveDelta).coerceIn(-400, 600),
-                    totalXp = it.totalXp + xpGain
-                )
+            // If this match belongs to an active Offline Tournament, record its official result!
+            if (st.activeTournamentId != null && st.activeTournamentMatchId != null) {
+                applyResultToTournament(st.activeTournamentId, st.activeTournamentMatchId, resultPgn, archivedId)
             }
-            recordDailyActivity(gamesDelta = 1, puzzlesDelta = 0, xpDelta = xpGain, ratingSnapshot = newRatedElo)
+
+            // CRITICAL FIX (Bug C): Separate Local 2-Player profile stats from Single-Player Bot Elo/XP!
+            if (st.isTwoPlayerMatch) {
+                updateLocalTwoPlayerProfilesAfterMatch(st, resultPgn)
+                recordDailyActivity(gamesDelta = 1, puzzlesDelta = 0, xpDelta = 15, ratingSnapshot = settings.value.playerRatedElo)
+            } else {
+                val s = settings.value
+                val scoreActual = if (playerWon) 1.0 else if (isDraw) 0.5 else 0.0
+                val oppElo = st.botConfig.targetElo
+                val expected = 1.0 / (1.0 + 10.0.pow((oppElo - s.playerRatedElo) / 400.0))
+                val kFactor = if (st.mode == GameModeType.RATED_PRACTICE) 32 else 14
+                val newRatedElo = (s.playerRatedElo + kFactor * (scoreActual - expected)).roundToInt().coerceIn(100, 3100)
+
+                val adaptiveDelta = if (st.botConfig.personality == BotPersonality.ADAPTIVE_OPPONENT) {
+                    if (playerWon) 45 else if (isDraw) 5 else -35
+                } else 0
+                val xpGain = if (playerWon) 35 else if (isDraw) 20 else 10
+
+                updateSettings {
+                    it.copy(
+                        playerRatedElo = newRatedElo,
+                        adaptiveBotOffset = (it.adaptiveBotOffset + adaptiveDelta).coerceIn(-400, 600),
+                        totalXp = it.totalXp + xpGain
+                    )
+                }
+                // Sync active LocalProfile as well
+                container.dao.getLocalProfileById(s.activeProfileId)?.let { prof ->
+                    container.dao.upsertLocalProfile(
+                        prof.copy(
+                            localEstimatedElo = newRatedElo,
+                            gamesPlayed = prof.gamesPlayed + 1,
+                            wins = prof.wins + (if (playerWon) 1 else 0),
+                            draws = prof.draws + (if (isDraw) 1 else 0),
+                            losses = prof.losses + (if (!playerWon && !isDraw) 1 else 0),
+                            totalXp = prof.totalXp + xpGain
+                        )
+                    )
+                }
+                recordDailyActivity(gamesDelta = 1, puzzlesDelta = 0, xpDelta = xpGain, ratingSnapshot = newRatedElo)
+            }
         }
     }
 
-    private suspend fun saveFinishedMatchToArchive(st: ActiveMatchState, term: GameTermination) {
-        if (st.moveHistory.isEmpty()) return
+    private suspend fun updateLocalTwoPlayerProfilesAfterMatch(st: ActiveMatchState, resultCode: String) {
+        val wProf = st.whiteProfileId?.let { container.dao.getLocalProfileById(it) }
+        val bProf = st.blackProfileId?.let { container.dao.getLocalProfileById(it) }
+        val wScore = when (resultCode) {
+            "1-0" -> 1.0
+            "0-1" -> 0.0
+            else -> 0.5
+        }
+        val bScore = 1.0 - wScore
+        val wElo = wProf?.localEstimatedElo ?: 1200
+        val bElo = bProf?.localEstimatedElo ?: 1200
+
+        if (wProf != null) {
+            val expW = 1.0 / (1.0 + 10.0.pow((bElo - wElo) / 400.0))
+            val nextEloW = (wElo + 16 * (wScore - expW)).roundToInt().coerceIn(100, 3100)
+            container.dao.upsertLocalProfile(
+                wProf.copy(
+                    localEstimatedElo = nextEloW,
+                    gamesPlayed = wProf.gamesPlayed + 1,
+                    wins = wProf.wins + (if (resultCode == "1-0") 1 else 0),
+                    draws = wProf.draws + (if (resultCode == "1/2-1/2") 1 else 0),
+                    losses = wProf.losses + (if (resultCode == "0-1") 1 else 0),
+                    totalXp = wProf.totalXp + (if (resultCode == "1-0") 25 else 15)
+                )
+            )
+        }
+        if (bProf != null && bProf.id != wProf?.id) {
+            val expB = 1.0 / (1.0 + 10.0.pow((wElo - bElo) / 400.0))
+            val nextEloB = (bElo + 16 * (bScore - expB)).roundToInt().coerceIn(100, 3100)
+            container.dao.upsertLocalProfile(
+                bProf.copy(
+                    localEstimatedElo = nextEloB,
+                    gamesPlayed = bProf.gamesPlayed + 1,
+                    wins = bProf.wins + (if (resultCode == "0-1") 1 else 0),
+                    draws = bProf.draws + (if (resultCode == "1/2-1/2") 1 else 0),
+                    losses = bProf.losses + (if (resultCode == "1-0") 1 else 0),
+                    totalXp = bProf.totalXp + (if (resultCode == "0-1") 25 else 15)
+                )
+            )
+        }
+    }
+
+    private suspend fun saveFinishedMatchToArchive(st: ActiveMatchState, term: GameTermination): Long? {
+        if (st.moveHistory.isEmpty()) return null
         val s = settings.value
-        val whiteName = when {
-            st.mode == GameModeType.LOCAL_2_PLAYERS -> if (s.languageCode == "ar") "اللاعب الأبيض" else "White Player"
-            st.playerColor == PieceColor.WHITE -> s.playerName
-            else -> "${st.botConfig.botNameEn} (${st.botConfig.targetElo})"
-        }
-        val blackName = when {
-            st.mode == GameModeType.LOCAL_2_PLAYERS -> if (s.languageCode == "ar") "اللاعب الأسود" else "Black Player"
-            st.playerColor == PieceColor.BLACK -> s.playerName
-            else -> "${st.botConfig.botNameEn} (${st.botConfig.targetElo})"
-        }
+        val isAr = s.languageCode == "ar"
+        val (whiteName, blackName) = MatchHistoryReducer.resolvePlayerNames(st, s.playerName, isAr)
 
         val today = LocalDate.now().toString().replace('-', '.')
         val pgn = SanPgnCodec.exportPgn(
@@ -752,15 +1121,15 @@ class ShahmatMainViewModel(
         val wAcc = MoveClassifier.computeAccuracyScore(allClassified.filter { it.plyIndex % 2 == 0 })
         val bAcc = MoveClassifier.computeAccuracyScore(allClassified.filter { it.plyIndex % 2 == 1 })
 
-        container.dao.insertSavedGame(
+        return container.dao.insertSavedGame(
             SavedGameEntity(
                 createdAtEpochMs = System.currentTimeMillis(),
                 gameMode = st.mode.name,
                 whiteName = whiteName,
                 blackName = blackName,
-                playerColor = if (st.mode == GameModeType.LOCAL_2_PLAYERS) "BOTH" else st.playerColor.name,
-                botElo = if (st.mode == GameModeType.LOCAL_2_PLAYERS) null else st.botConfig.targetElo,
-                botPersonality = st.botConfig.personality.name,
+                playerColor = if (st.isTwoPlayerMatch) "BOTH" else st.playerColor.name,
+                botElo = if (st.isTwoPlayerMatch) null else st.botConfig.targetElo,
+                botPersonality = if (st.isTwoPlayerMatch) null else st.botConfig.personality.name,
                 initialFen = st.initialFen,
                 finalFen = st.currentBoard.toFen(),
                 isChess960 = st.currentBoard.isChess960,
@@ -775,7 +1144,10 @@ class ShahmatMainViewModel(
                 whiteAccuracy = wAcc,
                 blackAccuracy = bAcc,
                 classifiedMovesJson = json.encodeToString(allClassified),
-                timeControlLabel = st.timeControl.label
+                timeControlLabel = st.timeControl.label,
+                moveTimesMsCsv = st.moveTimeSpentMs.joinToString(","),
+                whiteProfileId = st.whiteProfileId,
+                blackProfileId = st.blackProfileId
             )
         )
     }
@@ -803,64 +1175,68 @@ class ShahmatMainViewModel(
                 incrementMs = st.timeControl.incrementSeconds * 1000L,
                 delayMs = st.timeControl.delaySeconds * 1000L,
                 useClock = st.timeControl.isTimed,
-                survivalStage = st.survivalStage
+                survivalStage = st.survivalStage,
+                autoFlipTwoPlayer = st.autoFlipTwoPlayer,
+                isBoardFlipped = st.isBoardFlipped,
+                passAndPlayHandoff = st.passAndPlayHandoff,
+                whitePlayerName = st.whitePlayerName,
+                blackPlayerName = st.blackPlayerName,
+                whiteProfileId = st.whiteProfileId,
+                blackProfileId = st.blackProfileId,
+                timeControlLabel = st.timeControl.label,
+                timeControlCategory = st.timeControl.category.name,
+                initialSecondsWhite = st.timeControl.initialSecondsWhite,
+                initialSecondsBlack = st.timeControl.initialSecondsBlack,
+                isTwoPlayerSubMode = st.isTwoPlayerSubMode
             )
         )
     }
 
     // ========================================================================
-    // GAME MANAGEMENT CONTROLS (Undo, Redo, Flip, Pause, Draw, Resign, Save, Share)
+    // GAME MANAGEMENT CONTROLS (Undo, Redo, Flip, Pause, Draw, Resign, Export)
     // ========================================================================
 
     fun undoMove() {
         botMoveJob?.cancel()
         val st = _matchState.value
         if (st.moveHistory.isEmpty()) return
-        // If playing vs Bot and it's player's turn, pop 2 plies (bot + player) so player gets their turn back!
-        val pliesToPop = if (st.mode != GameModeType.LOCAL_2_PLAYERS && !st.whatIfSandboxActive &&
-            st.currentBoard.sideToMove == st.playerColor && st.moveHistory.size >= 2
-        ) 2 else 1
-
-        val poppedMoves = st.moveHistory.takeLast(pliesToPop)
-        val remainingMoves = st.moveHistory.dropLast(pliesToPop)
-        val remainingBoards = st.boardHistory.dropLast(pliesToPop)
-        val remainingSans = st.sanHistory.dropLast(pliesToPop)
-        val remainingClass = st.classifications.filterKeys { it < remainingMoves.size }
-
-        _matchState.update {
-            it.copy(
-                boardHistory = remainingBoards,
-                moveHistory = remainingMoves,
-                sanHistory = remainingSans,
-                redoStack = poppedMoves.reversed() + it.redoStack,
-                classifications = remainingClass,
-                manualTermination = null,
-                isBotThinking = false,
-                activeArrows = emptyList()
-            )
+        val nextState = MatchHistoryReducer.undo(st)
+        turnStartedMonoMs = monotonicMillis()
+        _matchState.value = nextState
+        viewModelScope.launch {
+            if (nextState.moveHistory.isEmpty()) container.dao.clearActiveCheckpoint()
+            else persistCheckpoint()
         }
-        viewModelScope.launch { persistCheckpoint() }
     }
 
     fun redoMove() {
         val st = _matchState.value
-        val next = st.redoStack.firstOrNull() ?: return
-        _matchState.update { it.copy(redoStack = it.redoStack.drop(1)) }
-        executeCommittedMove(next)
+        val (movesToReplay, remainingRedo) = MatchHistoryReducer.extractValidRedoMoves(st)
+        if (movesToReplay.isEmpty()) {
+            if (st.redoStack.isNotEmpty()) _matchState.update { it.copy(redoStack = emptyList()) }
+            return
+        }
+        _matchState.update { it.copy(redoStack = remainingRedo) }
+        for ((idx, mv) in movesToReplay.withIndex()) {
+            val isLast = idx == movesToReplay.lastIndex
+            executeCommittedMove(mv, clearRedoStack = false, triggerBotAfter = isLast)
+        }
     }
 
     fun flipBoard() {
         _matchState.update { it.copy(isBoardFlipped = !it.isBoardFlipped) }
+        viewModelScope.launch { persistCheckpoint() }
     }
 
     fun togglePause() {
+        turnStartedMonoMs = monotonicMillis()
         _matchState.update { it.copy(isPaused = !it.isPaused) }
     }
 
     fun resignMatch() {
         val st = _matchState.value
         if (st.effectiveTermination.isGameOver) return
-        val loser = if (st.mode == GameModeType.LOCAL_2_PLAYERS) st.currentBoard.sideToMove else st.playerColor
+        val loser = if (st.isTwoPlayerMatch) st.currentBoard.sideToMove else st.playerColor
         val term = if (loser == PieceColor.WHITE) GameTermination.RESIGNATION_BLACK_WINS else GameTermination.RESIGNATION_WHITE_WINS
         onMatchTerminated(term)
     }
@@ -868,11 +1244,10 @@ class ShahmatMainViewModel(
     fun offerDraw() {
         val st = _matchState.value
         if (st.effectiveTermination.isGameOver) return
-        if (st.mode == GameModeType.LOCAL_2_PLAYERS) {
+        if (st.isTwoPlayerMatch) {
             onMatchTerminated(GameTermination.DRAW_AGREEMENT)
             return
         }
-        // Bot evaluates draw offer realistically! Accepts if position is roughly equal/worse for bot after move 12
         val botColor = st.playerColor.opposite
         val whiteCp = st.liveEvalWhite.centipawns ?: 0
         val botCp = if (botColor == PieceColor.WHITE) whiteCp else -whiteCp
@@ -888,12 +1263,22 @@ class ShahmatMainViewModel(
         }
     }
 
+    fun setStatusBanner(message: String?) {
+        _matchState.update { it.copy(statusBannerMessage = message) }
+    }
+
+    /**
+     * Exports PGN with consistent 1P and 2P player names (Fixes Bug B).
+     */
     fun exportCurrentMatchPgn(): String {
         val st = _matchState.value
+        val s = settings.value
+        val (whiteName, blackName) = MatchHistoryReducer.resolvePlayerNames(st, s.playerName, s.languageCode == "ar")
         return SanPgnCodec.exportPgn(
-            white = if (st.playerColor == PieceColor.WHITE) settings.value.playerName else st.botConfig.botNameEn,
-            black = if (st.playerColor == PieceColor.BLACK) settings.value.playerName else st.botConfig.botNameEn,
+            white = whiteName,
+            black = blackName,
             date = LocalDate.now().toString().replace('-', '.'),
+            event = "SHAHMAT ${st.mode.titleEn}",
             initialFen = st.initialFen,
             isChess960 = st.currentBoard.isChess960,
             moves = st.moveHistory,
@@ -932,7 +1317,7 @@ class ShahmatMainViewModel(
     }
 
     // ========================================================================
-    // ALL 10 AI COACH TOOLS
+    // AI COACH TOOLS
     // ========================================================================
 
     fun requestCoachHint() {
@@ -958,7 +1343,7 @@ class ShahmatMainViewModel(
             val isAr = settings.value.languageCode == "ar"
             _matchState.update {
                 it.copy(
-                    activeArrows = listOf(BoardArrow(mv.from, mv.to, androidx.compose.ui.graphics.Color(0xDD4CAF50))),
+                    activeArrows = listOf(BoardArrow(mv.from, mv.to, Color(0xDD10B981))),
                     statusBannerMessage = if (isAr) "أفضل نقلة مقترحة: $san (${res.primaryEval.formattedString()})"
                     else "Best Move: $san (${res.primaryEval.formattedString()})"
                 )
@@ -1044,7 +1429,7 @@ class ShahmatMainViewModel(
     }
 
     // ========================================================================
-    // GAME REVIEW & INTERACTIVE ANALYSIS BOARD
+    // POST-GAME REVIEW & ADVANCED INTERACTIVE ANALYSIS (Part 9 & Part 13.4)
     // ========================================================================
 
     fun launchPostGameReview(
@@ -1052,7 +1437,8 @@ class ShahmatMainViewModel(
         moves: List<Move> = _matchState.value.moveHistory,
         isChess960: Boolean = _matchState.value.currentBoard.isChess960,
         existingClass: List<ClassifiedMove>? = _matchState.value.classifications.values.sortedBy { it.plyIndex }
-            .takeIf { it.size == _matchState.value.moveHistory.size }
+            .takeIf { it.size == _matchState.value.moveHistory.size },
+        moveTimesMs: List<Long> = _matchState.value.moveTimeSpentMs
     ) {
         navigateTo(AppScreenRoute.GAME_REVIEW)
         viewModelScope.launch {
@@ -1063,7 +1449,8 @@ class ShahmatMainViewModel(
                 isChess960 = isChess960,
                 existingClassifications = existingClass,
                 reviewDepth = 9,
-                referenceOpponentElo = _matchState.value.botConfig.targetElo
+                referenceOpponentElo = _matchState.value.botConfig.targetElo,
+                moveTimesMs = moveTimesMs
             )
             _reviewReport.value = report
             _isReviewLoading.value = false
@@ -1078,12 +1465,13 @@ class ShahmatMainViewModel(
             moves.add(mv)
             b = b.makeMove(mv)
         }
+        val moveTimes = saved.moveTimesMsCsv.split(",").mapNotNull { it.toLongOrNull() }
         val cached = runCatching { json.decodeFromString<List<ClassifiedMove>>(saved.classifiedMovesJson) }
             .getOrNull()?.takeIf { it.size == moves.size }
-        launchPostGameReview(saved.initialFen, moves, saved.isChess960, cached)
+        launchPostGameReview(saved.initialFen, moves, saved.isChess960, cached, moveTimes)
     }
 
-    fun retryFromReviewPly(report: FullGameReviewReport, plyIndex: Int) {
+    fun retryFromReviewPly(report: FullGameReviewReport, plyIndex: Int, coachMode: Boolean = true) {
         var b = ChessBoard.fromFen(report.initialFen, report.ecoCode == "960")
         for (i in 0 until plyIndex) {
             val uci = report.classifiedMoves.getOrNull(i)?.moveUci ?: break
@@ -1091,7 +1479,7 @@ class ShahmatMainViewModel(
             b = b.makeMove(mv)
         }
         startNewMatch(
-            mode = GameModeType.AI_COACH_MODE,
+            mode = if (coachMode) GameModeType.AI_COACH_MODE else GameModeType.CONTINUE_FROM_POSITION,
             playerColor = b.sideToMove,
             botConfig = _matchState.value.botConfig,
             customFen = b.toFen()
@@ -1125,6 +1513,12 @@ class ShahmatMainViewModel(
 
     fun onAnalysisBoardMove(move: Move) {
         val st = _analysisState.value
+        // If branching off an earlier ply when a main line already exists, automatically save the previous branch!
+        val updatedBranches = if (st.cursorIndex < st.sanHistory.size) {
+            val branchLabel = "Line ${st.savedVariations.size + 1} (from ply ${st.cursorIndex})"
+            (st.savedVariations + (branchLabel to st.sanHistory)).takeLast(8)
+        } else st.savedVariations
+
         val cur = st.viewedBoard
         val san = SanPgnCodec.moveToSan(cur, move)
         val next = cur.makeMove(move)
@@ -1136,7 +1530,10 @@ class ShahmatMainViewModel(
                 boardHistory = trimmedBoards,
                 moveHistory = trimmedMoves,
                 sanHistory = trimmedSans,
-                cursorIndex = trimmedBoards.lastIndex
+                cursorIndex = trimmedBoards.lastIndex,
+                savedVariations = updatedBranches,
+                userHighlightedSquares = emptySet(),
+                userArrows = emptyList()
             )
         }
         playSfx(ChessSoundEffect.MOVE)
@@ -1148,6 +1545,107 @@ class ShahmatMainViewModel(
         val clamped = newIndex.coerceIn(0, st.boardHistory.lastIndex)
         _analysisState.update { it.copy(cursorIndex = clamped) }
         restartLiveAnalysisStream()
+    }
+
+    fun flipAnalysisBoard() {
+        _analysisState.update { it.copy(isFlipped = !it.isFlipped) }
+    }
+
+    fun toggleAnalysisSquareHighlight(sq: Square) {
+        _analysisState.update { st ->
+            val next = if (sq in st.userHighlightedSquares) st.userHighlightedSquares - sq else st.userHighlightedSquares + sq
+            st.copy(userHighlightedSquares = next)
+        }
+    }
+
+    fun addOrToggleAnalysisArrow(from: Square, to: Square) {
+        if (from == to) return
+        _analysisState.update { st ->
+            val exists = st.userArrows.any { it.from == from && it.to == to }
+            val next = if (exists) st.userArrows.filterNot { it.from == from && it.to == to }
+            else st.userArrows + BoardArrow(from, to, Color(0xDDF59E0B))
+            st.copy(userArrows = next)
+        }
+    }
+
+    fun clearAnalysisAnnotations() {
+        _analysisState.update { it.copy(userHighlightedSquares = emptySet(), userArrows = emptyList()) }
+    }
+
+    fun setAnalysisMoveComment(plyIndex: Int, comment: String) {
+        _analysisState.update { st ->
+            val next = st.moveComments.toMutableMap()
+            if (comment.isBlank()) next.remove(plyIndex) else next[plyIndex] = comment.trim()
+            st.copy(moveComments = next)
+        }
+    }
+
+    fun exportAnnotatedAnalysisPgn(): String {
+        val st = _analysisState.value
+        val sb = StringBuilder()
+        sb.appendLine("[Event \"SHAHMAT Analysis Study\"]")
+        sb.appendLine("[Site \"Offline\"]")
+        sb.appendLine("[Date \"${LocalDate.now().toString().replace('-', '.')}\"]")
+        if (st.initialFen != ChessBoard.START_FEN) {
+            sb.appendLine("[SetUp \"1\"]")
+            sb.appendLine("[FEN \"${st.initialFen}\"]")
+        }
+        sb.appendLine()
+        for (i in st.sanHistory.indices) {
+            if (i % 2 == 0) sb.append("${(i / 2) + 1}. ")
+            sb.append(st.sanHistory[i]).append(' ')
+            st.moveComments[i + 1]?.let { c ->
+                sb.append("{ ").append(c.replace('}', ')')).append(" } ")
+            }
+        }
+        if (st.savedVariations.isNotEmpty()) {
+            sb.append("{ Variations: ")
+            sb.append(st.savedVariations.joinToString(" | ") { "${it.first}: ${it.second.joinToString(" ")}" })
+            sb.append(" } ")
+        }
+        sb.append("*")
+        return sb.toString().trim()
+    }
+
+    fun saveCurrentAnalysisPosition(title: String) {
+        if (title.isBlank()) return
+        val st = _analysisState.value
+        viewModelScope.launch {
+            container.dao.upsertSavedPosition(
+                SavedAnalysisPositionEntity(
+                    title = title.trim(),
+                    fen = st.viewedBoard.toFen(),
+                    pgnWithAnnotations = exportAnnotatedAnalysisPgn(),
+                    arrowsCsv = st.userArrows.joinToString(",") { "${it.from.toAlgebraic()}-${it.to.toAlgebraic()}" },
+                    highlightedSquaresCsv = st.userHighlightedSquares.joinToString(",") { it.toAlgebraic() },
+                    userComment = st.moveComments[st.cursorIndex].orEmpty()
+                )
+            )
+        }
+    }
+
+    fun loadSavedAnalysisPosition(saved: SavedAnalysisPositionEntity) {
+        openAnalysisBoard(fen = saved.fen)
+        val sqs = saved.highlightedSquaresCsv.split(",").mapNotNull { Square.fromAlgebraic(it) }.toSet()
+        val arrs = saved.arrowsCsv.split(",").mapNotNull { token ->
+            val parts = token.split("-")
+            if (parts.size == 2) {
+                val f = Square.fromAlgebraic(parts[0])
+                val t = Square.fromAlgebraic(parts[1])
+                if (f != null && t != null) BoardArrow(f, t, Color(0xDDF59E0B)) else null
+            } else null
+        }
+        _analysisState.update {
+            it.copy(
+                userHighlightedSquares = sqs,
+                userArrows = arrs,
+                moveComments = if (saved.userComment.isNotBlank()) mapOf(0 to saved.userComment) else emptyMap()
+            )
+        }
+    }
+
+    fun deleteSavedAnalysisPosition(id: Long) {
+        viewModelScope.launch { container.dao.deleteSavedPosition(id) }
     }
 
     fun updateAnalysisDepthAndMultiPv(depth: Int, multiPv: Int) {
@@ -1191,22 +1689,251 @@ class ShahmatMainViewModel(
             _analysisState.update { it.copy(isAnalyzing = false, engineResult = null) }
             return
         }
+        val fenToAnalyze = b.toFen()
         analysisStreamJob = viewModelScope.launch {
             _analysisState.update { it.copy(isAnalyzing = true) }
-            container.engineService.streamPositionAnalysis(
-                fen = b.toFen(),
-                maxDepth = st.targetDepth,
-                multiPv = st.multiPv,
-                isChess960 = b.isChess960
-            ).collect { result ->
-                _analysisState.update { it.copy(engineResult = result) }
+            try {
+                container.engineService.streamPositionAnalysis(
+                    fen = fenToAnalyze,
+                    maxDepth = st.targetDepth,
+                    multiPv = st.multiPv,
+                    isChess960 = b.isChess960
+                ).collect { result ->
+                    _analysisState.update { cur ->
+                        if (cur.viewedBoard.toFen() == fenToAnalyze) cur.copy(engineResult = result) else cur
+                    }
+                }
+            } finally {
+                _analysisState.update { it.copy(isAnalyzing = false) }
             }
-            _analysisState.update { it.copy(isAnalyzing = false) }
         }
     }
 
     // ========================================================================
-    // PUZZLE SYSTEM (All 5 Modes + 15 Categories + Progressive Hints)
+    // OFFLINE TOURNAMENT MODE (Part 13.1 — Round-Robin & Knockout)
+    // ========================================================================
+
+    fun createOfflineTournament(
+        name: String,
+        format: TournamentFormat,
+        timeControl: TimeControlConfig,
+        participants: List<TournamentParticipant>
+    ) {
+        if (name.isBlank() || participants.size < 2) return
+        viewModelScope.launch {
+            val seeded = participants.mapIndexed { idx, p -> p.copy(seed = idx + 1) }
+            val matches = when (format) {
+                TournamentFormat.ROUND_ROBIN -> OfflineTournamentEngine.generateRoundRobinPairings(seeded)
+                TournamentFormat.KNOCKOUT -> OfflineTournamentEngine.generateKnockoutInitialPairings(seeded)
+            }
+            container.dao.upsertTournament(
+                OfflineTournamentEntity(
+                    name = name.trim(),
+                    format = format.name,
+                    timeControlJson = json.encodeToString(timeControl),
+                    participantsJson = json.encodeToString(seeded),
+                    matchesJson = json.encodeToString(matches),
+                    currentRound = 1,
+                    isCompleted = false
+                )
+            )
+        }
+    }
+
+    fun launchTournamentMatch(tournament: OfflineTournamentEntity, pairing: TournamentPairing) {
+        val participants = runCatching { json.decodeFromString<List<TournamentParticipant>>(tournament.participantsJson) }
+            .getOrDefault(emptyList())
+        val tc = runCatching { json.decodeFromString<TimeControlConfig>(tournament.timeControlJson) }
+            .getOrDefault(TimeControlConfig("10+0", TimeControlCategory.RAPID, 600, 600, 0, 0))
+        val whiteP = participants.firstOrNull { it.seed == pairing.whiteSeed }
+        val blackP = participants.firstOrNull { it.seed == pairing.blackSeed }
+
+        val bothHuman = (whiteP?.isBot != true) && (blackP?.isBot != true)
+        if (bothHuman) {
+            startNewMatch(
+                mode = GameModeType.CLASSIC_CHESS,
+                timeControl = tc,
+                autoFlip2P = true,
+                isTwoPlayerSubMode = true,
+                whitePlayerName = pairing.whiteName,
+                blackPlayerName = pairing.blackName,
+                whiteProfileId = whiteP?.localProfileId,
+                blackProfileId = blackP?.localProfileId,
+                tournamentId = tournament.id,
+                tournamentMatchId = pairing.matchId
+            )
+        } else {
+            val humanIsWhite = whiteP?.isBot != true
+            val botPart = if (humanIsWhite) blackP else whiteP
+            startNewMatch(
+                mode = GameModeType.CLASSIC_CHESS,
+                playerColor = if (humanIsWhite) PieceColor.WHITE else PieceColor.BLACK,
+                botConfig = BotConfig(
+                    targetElo = botPart?.botElo ?: 1400,
+                    botNameEn = botPart?.name ?: "Tournament Bot",
+                    botNameAr = botPart?.name ?: "بوت البطولة"
+                ),
+                timeControl = tc,
+                whitePlayerName = pairing.whiteName,
+                blackPlayerName = pairing.blackName,
+                whiteProfileId = whiteP?.localProfileId,
+                blackProfileId = blackP?.localProfileId,
+                tournamentId = tournament.id,
+                tournamentMatchId = pairing.matchId
+            )
+        }
+    }
+
+    fun recordTournamentResultManually(tournamentId: Long, matchId: String, resultCode: String) {
+        viewModelScope.launch {
+            applyResultToTournament(tournamentId, matchId, resultCode, null)
+        }
+    }
+
+    private suspend fun applyResultToTournament(
+        tournamentId: Long,
+        matchId: String,
+        resultCode: String,
+        archivedGameId: Long?
+    ) {
+        val t = container.dao.getTournamentById(tournamentId) ?: return
+        val participants = runCatching { json.decodeFromString<List<TournamentParticipant>>(t.participantsJson) }.getOrDefault(emptyList())
+        val matches = runCatching { json.decodeFromString<List<TournamentPairing>>(t.matchesJson) }.getOrDefault(emptyList())
+        val updated = matches.map { m ->
+            if (m.matchId == matchId) m.copy(resultCode = resultCode, archivedGameId = archivedGameId ?: m.archivedGameId) else m
+        }
+
+        if (t.format == TournamentFormat.KNOCKOUT.name) {
+            val (advancedMatches, koWinner) = OfflineTournamentEngine.advanceKnockoutIfReady(participants, updated)
+            val maxRound = advancedMatches.maxOfOrNull { it.round } ?: t.currentRound
+            container.dao.upsertTournament(
+                t.copy(
+                    matchesJson = json.encodeToString(advancedMatches),
+                    currentRound = maxRound,
+                    isCompleted = koWinner != null,
+                    winnerName = koWinner
+                )
+            )
+        } else {
+            val allDone = updated.isNotEmpty() && updated.all { it.isPlayed }
+            val leader = if (allDone) OfflineTournamentEngine.computeStandings(participants, updated).firstOrNull()?.name else null
+            val nextRound = updated.firstOrNull { !it.isPlayed }?.round ?: (updated.maxOfOrNull { it.round } ?: 1)
+            container.dao.upsertTournament(
+                t.copy(
+                    matchesJson = json.encodeToString(updated),
+                    currentRound = nextRound,
+                    isCompleted = allDone,
+                    winnerName = leader
+                )
+            )
+        }
+    }
+
+    fun deleteTournament(id: Long) {
+        viewModelScope.launch { container.dao.deleteTournament(id) }
+    }
+
+    // ========================================================================
+    // STANDALONE OVER-THE-BOARD CHESS CLOCK MODE (Part 13.3)
+    // ========================================================================
+
+    fun configureStandaloneClock(config: TimeControlConfig) {
+        standaloneClockJob?.cancel()
+        val effective = if (config.isTimed) config else TimeControlConfig("5+3", TimeControlCategory.BLITZ, 300, 300, 3, 0)
+        _standaloneClock.value = StandaloneClockState(
+            config = effective,
+            whiteRemainingMs = effective.initialSecondsWhite * 1000L,
+            blackRemainingMs = effective.initialSecondsBlack * 1000L,
+            delayRemainingMs = effective.delaySeconds * 1000L
+        )
+    }
+
+    fun tapStandaloneClockPanel(tappedSide: PieceColor) {
+        val st = _standaloneClock.value
+        if (st.flaggedSide != null) return
+
+        // Before game starts, tapping either panel starts the OPPONENT's clock (or tapping Black starts White's clock)
+        if (st.activeSide == null) {
+            val firstRunningSide = if (tappedSide == PieceColor.BLACK) PieceColor.WHITE else PieceColor.BLACK
+            _standaloneClock.update {
+                it.copy(
+                    activeSide = firstRunningSide,
+                    isRunning = true,
+                    delayRemainingMs = it.config.delaySeconds * 1000L
+                )
+            }
+            playSfx(ChessSoundEffect.MOVE)
+            ensureStandaloneClockTicker()
+            return
+        }
+
+        // During play, only tapping the currently active player's clock finishes their move & hands turn to opponent!
+        if (st.activeSide != tappedSide || !st.isRunning) return
+
+        val incMs = st.config.incrementSeconds * 1000L
+        _standaloneClock.update { cur ->
+            cur.copy(
+                whiteRemainingMs = if (tappedSide == PieceColor.WHITE) cur.whiteRemainingMs + incMs else cur.whiteRemainingMs,
+                blackRemainingMs = if (tappedSide == PieceColor.BLACK) cur.blackRemainingMs + incMs else cur.blackRemainingMs,
+                whiteMoves = if (tappedSide == PieceColor.WHITE) cur.whiteMoves + 1 else cur.whiteMoves,
+                blackMoves = if (tappedSide == PieceColor.BLACK) cur.blackMoves + 1 else cur.blackMoves,
+                activeSide = tappedSide.opposite,
+                delayRemainingMs = cur.config.delaySeconds * 1000L
+            )
+        }
+        playSfx(ChessSoundEffect.MOVE)
+        ensureStandaloneClockTicker()
+    }
+
+    fun toggleStandaloneClockPause() {
+        val st = _standaloneClock.value
+        if (st.activeSide == null || st.flaggedSide != null) return
+        _standaloneClock.update { it.copy(isRunning = !it.isRunning) }
+    }
+
+    fun resetStandaloneClock() {
+        configureStandaloneClock(_standaloneClock.value.config)
+    }
+
+    private fun ensureStandaloneClockTicker() {
+        if (standaloneClockJob?.isActive == true) return
+        standaloneClockJob = viewModelScope.launch {
+            var lastMono = monotonicMillis()
+            while (isActive) {
+                delay(50L)
+                val now = monotonicMillis()
+                val dt = (now - lastMono).coerceIn(0L, 250L)
+                lastMono = now
+
+                val st = _standaloneClock.value
+                if (!st.isRunning || st.activeSide == null || st.flaggedSide != null) continue
+                if (st.delayRemainingMs > 0L) {
+                    _standaloneClock.update { it.copy(delayRemainingMs = (it.delayRemainingMs - dt).coerceAtLeast(0L)) }
+                    continue
+                }
+                if (st.activeSide == PieceColor.WHITE) {
+                    val rem = (st.whiteRemainingMs - dt).coerceAtLeast(0L)
+                    if (rem == 0L) {
+                        playSfx(ChessSoundEffect.CHECKMATE)
+                        _standaloneClock.update { it.copy(whiteRemainingMs = 0L, isRunning = false, flaggedSide = PieceColor.WHITE) }
+                    } else {
+                        _standaloneClock.update { it.copy(whiteRemainingMs = rem) }
+                    }
+                } else {
+                    val rem = (st.blackRemainingMs - dt).coerceAtLeast(0L)
+                    if (rem == 0L) {
+                        playSfx(ChessSoundEffect.CHECKMATE)
+                        _standaloneClock.update { it.copy(blackRemainingMs = 0L, isRunning = false, flaggedSide = PieceColor.BLACK) }
+                    } else {
+                        _standaloneClock.update { it.copy(blackRemainingMs = rem) }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // PUZZLE SYSTEM (All 5 Modes + 15 Categories + History & Favorites)
     // ========================================================================
 
     fun startPuzzleMode(subMode: PuzzlePlaySubMode, category: PuzzleCategory? = null) {
@@ -1248,6 +1975,25 @@ class ShahmatMainViewModel(
         }
     }
 
+    fun loadPuzzleById(puzzleId: String) {
+        viewModelScope.launch {
+            val target = container.puzzleRepository.getAllPuzzles().firstOrNull { it.id == puzzleId } ?: return@launch
+            navigateTo(AppScreenRoute.PUZZLES)
+            loadSpecificPuzzle(target, PuzzlePlaySubMode.STANDARD)
+        }
+    }
+
+    fun toggleFavoriteCurrentPuzzle() {
+        val p = _puzzleState.value.currentPuzzle ?: return
+        viewModelScope.launch {
+            val prev = container.dao.getPuzzleHistoryItem(p.id)
+            container.dao.upsertPuzzleHistory(
+                (prev ?: PuzzleHistoryEntity(puzzleId = p.id, category = p.category, rating = p.rating, solved = _puzzleState.value.solved))
+                    .copy(isFavorite = !(prev?.isFavorite ?: false), lastPlayedEpochMs = System.currentTimeMillis())
+            )
+        }
+    }
+
     private fun loadSpecificPuzzle(puzzle: ChessPuzzle, subMode: PuzzlePlaySubMode) {
         val preSetupBoard = ChessBoard.fromFen(puzzle.fen)
         val oppSetupMove = preSetupBoard.findLegalMoveFromUci(puzzle.moves.first())
@@ -1258,6 +2004,7 @@ class ShahmatMainViewModel(
                 subMode = subMode,
                 currentPuzzle = puzzle,
                 board = startBoard,
+                previousBoard = preSetupBoard,
                 lastOpponentMove = oppSetupMove,
                 nextExpectedMoveIdx = 1,
                 solved = false,
@@ -1278,7 +2025,6 @@ class ShahmatMainViewModel(
         val playedUci = move.toUci()
         val isAr = settings.value.languageCode == "ar"
 
-        // Also accept any alternative move that delivers immediate checkmate in 1!
         val afterPlayer = st.board.makeMove(move)
         val isImmediateMate = afterPlayer.generateLegalMoves().isEmpty() && afterPlayer.isInCheck()
 
@@ -1286,13 +2032,14 @@ class ShahmatMainViewModel(
             playSfx(ChessSoundEffect.MOVE)
             val nextReplyIdx = st.nextExpectedMoveIdx + 1
             if (nextReplyIdx >= puzzle.moves.size || isImmediateMate) {
-                // PUZZLE SOLVED!
                 playSfx(ChessSoundEffect.BRILLIANT)
                 val newStreak = st.streakCount + 1
                 val newRush = st.rushSolvedCount + 1
                 _puzzleState.update {
                     it.copy(
+                        previousBoard = st.board,
                         board = afterPlayer,
+                        lastOpponentMove = move,
                         solved = true,
                         streakCount = newStreak,
                         rushSolvedCount = newRush,
@@ -1311,6 +2058,18 @@ class ShahmatMainViewModel(
                             totalXp = it.totalXp + puzzle.xp
                         )
                     }
+                    val prevHist = container.dao.getPuzzleHistoryItem(puzzle.id)
+                    container.dao.upsertPuzzleHistory(
+                        PuzzleHistoryEntity(
+                            puzzleId = puzzle.id,
+                            category = puzzle.category,
+                            rating = puzzle.rating,
+                            solved = true,
+                            attempts = (prevHist?.attempts ?: 0) + 1,
+                            isFavorite = prevHist?.isFavorite ?: false,
+                            lastPlayedEpochMs = System.currentTimeMillis()
+                        )
+                    )
                     recordDailyActivity(0, 1, puzzle.xp, cur.playerRatedElo)
                     if (st.subMode in setOf(PuzzlePlaySubMode.PUZZLE_RUSH, PuzzlePlaySubMode.PUZZLE_STREAK)) {
                         delay(650L)
@@ -1318,13 +2077,13 @@ class ShahmatMainViewModel(
                     }
                 }
             } else {
-                // Play opponent's forced tactical reply automatically!
                 val replyUci = puzzle.moves[nextReplyIdx]
                 val replyMove = afterPlayer.findLegalMoveFromUci(replyUci)
                 if (replyMove != null) {
                     val afterReply = afterPlayer.makeMove(replyMove)
                     _puzzleState.update {
                         it.copy(
+                            previousBoard = afterPlayer,
                             board = afterReply,
                             lastOpponentMove = replyMove,
                             nextExpectedMoveIdx = nextReplyIdx + 1,
@@ -1336,7 +2095,6 @@ class ShahmatMainViewModel(
                 }
             }
         } else {
-            // Wrong move!
             playSfx(ChessSoundEffect.BLUNDER)
             val nextLives = (st.survivalLives - 1).coerceAtLeast(0)
             val endedStreak = st.subMode == PuzzlePlaySubMode.PUZZLE_STREAK ||
@@ -1352,6 +2110,18 @@ class ShahmatMainViewModel(
                 )
             }
             viewModelScope.launch {
+                val prevHist = container.dao.getPuzzleHistoryItem(puzzle.id)
+                container.dao.upsertPuzzleHistory(
+                    PuzzleHistoryEntity(
+                        puzzleId = puzzle.id,
+                        category = puzzle.category,
+                        rating = puzzle.rating,
+                        solved = prevHist?.solved ?: false,
+                        attempts = (prevHist?.attempts ?: 0) + 1,
+                        isFavorite = prevHist?.isFavorite ?: false,
+                        lastPlayedEpochMs = System.currentTimeMillis()
+                    )
+                )
                 updateSettings { it.copy(puzzleRating = (it.puzzleRating - 10).coerceAtLeast(400)) }
             }
         }
@@ -1386,7 +2156,7 @@ class ShahmatMainViewModel(
     }
 
     // ========================================================================
-    // OPENINGS EXPLORER, FAVORITES & CUSTOM BOARD EDITOR
+    // OPENINGS EXPLORER, ARCHIVE TRASH/RESTORE/IMPORT & BOARD EDITOR
     // ========================================================================
 
     fun toggleFavoriteOpening(entry: EcoOpeningEntry, currentlyFav: Boolean) {
@@ -1404,6 +2174,12 @@ class ShahmatMainViewModel(
                     )
                 )
             }
+        }
+    }
+
+    fun updateOpeningExplorerPrefix(sans: List<String>) {
+        viewModelScope.launch {
+            _openingContinuations.value = container.openingRepository.getContinuations(sans)
         }
     }
 
@@ -1472,9 +2248,66 @@ class ShahmatMainViewModel(
         return fen
     }
 
+    // Soft-delete + Restore + Permanent Delete + PGN Import for Game Archive (Part 13.5)
     fun deleteArchivedGame(id: Long) {
-        viewModelScope.launch { container.dao.deleteSavedGame(id) }
+        viewModelScope.launch { container.dao.moveGameToTrash(id) }
     }
+
+    fun restoreArchivedGame(id: Long) {
+        viewModelScope.launch { container.dao.restoreGameFromTrash(id) }
+    }
+
+    fun permanentlyDeleteArchivedGame(id: Long) {
+        viewModelScope.launch { container.dao.permanentlyDeleteSavedGame(id) }
+    }
+
+    fun importPgnIntoArchive(pgnText: String): Boolean {
+        val trimmed = pgnText.trim()
+        if (trimmed.isBlank()) return false
+        val parsed = runCatching { SanPgnCodec.parsePgn(trimmed) }.getOrNull() ?: return false
+        if (parsed.moves.isEmpty() && parsed.initialFen == ChessBoard.START_FEN) return false
+
+        viewModelScope.launch {
+            var b = ChessBoard.fromFen(parsed.initialFen)
+            parsed.moves.forEach { b = b.makeMove(it) }
+            val opening = container.openingRepository.identifyOpening(parsed.sanMoves)
+            val whiteTag = Regex("""\[White\s+"([^"]+)"]""").find(trimmed)?.groupValues?.getOrNull(1) ?: "Imported White"
+            val blackTag = Regex("""\[Black\s+"([^"]+)"]""").find(trimmed)?.groupValues?.getOrNull(1) ?: "Imported Black"
+            val resTag = Regex("""\[Result\s+"([^"]+)"]""").find(trimmed)?.groupValues?.getOrNull(1) ?: b.gameTermination().pgnResult()
+
+            container.dao.insertSavedGame(
+                SavedGameEntity(
+                    createdAtEpochMs = System.currentTimeMillis(),
+                    gameMode = "IMPORTED_PGN",
+                    whiteName = whiteTag,
+                    blackName = blackTag,
+                    playerColor = "BOTH",
+                    botElo = null,
+                    botPersonality = null,
+                    initialFen = parsed.initialFen,
+                    finalFen = b.toFen(),
+                    isChess960 = false,
+                    uciMovesCsv = parsed.moves.joinToString(",") { it.toUci() },
+                    sanMovesCsv = parsed.sanMoves.joinToString(","),
+                    pgnText = trimmed,
+                    resultCode = resTag,
+                    terminationName = b.gameTermination().name,
+                    openingEco = opening?.eco ?: "A00",
+                    openingNameEn = opening?.nameEn ?: "Imported PGN",
+                    openingNameAr = opening?.nameAr ?: "مباراة مستوردة PGN",
+                    whiteAccuracy = 0.0,
+                    blackAccuracy = 0.0,
+                    classifiedMovesJson = "[]",
+                    timeControlLabel = "PGN"
+                )
+            )
+        }
+        return true
+    }
+
+    // ========================================================================
+    // LOCAL MODELS & SYZYGY TABLEBASE IMPORT (Part 10, Part 11, Part 13.7)
+    // ========================================================================
 
     fun importLocalModelFile(context: Context, uri: Uri, isGgufModel: Boolean) {
         viewModelScope.launch {
@@ -1492,6 +2325,45 @@ class ShahmatMainViewModel(
                 }
             }
         }
+    }
+
+    fun importLocalSyzygyFiles(context: Context, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                val syzygyDir = File(context.filesDir, "syzygy").apply { mkdirs() }
+                var copiedCount = 0
+                for (uri in uris) {
+                    val fileName = resolveDisplayName(context, uri) ?: continue
+                    if (!fileName.endsWith(".rtbw", ignoreCase = true) && !fileName.endsWith(".rtbz", ignoreCase = true)) {
+                        continue
+                    }
+                    val outFile = File(syzygyDir, fileName)
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        outFile.outputStream().use { out -> input.copyTo(out) }
+                    }
+                    copiedCount++
+                }
+                if (copiedCount > 0) {
+                    updateSettings { it.copy(localSyzygyPath = syzygyDir.absolutePath) }
+                }
+            }
+        }
+    }
+
+    fun clearLocalSyzygyFiles(context: Context) {
+        viewModelScope.launch {
+            runCatching {
+                File(context.filesDir, "syzygy").deleteRecursively()
+            }
+            updateSettings { it.copy(localSyzygyPath = "") }
+        }
+    }
+
+    private fun resolveDisplayName(context: Context, uri: Uri): String? {
+        return context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        } ?: uri.lastPathSegment?.substringAfterLast('/')
     }
 
     fun getCalibrationReport() = container.engineService.getFullCalibrationReport()

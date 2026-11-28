@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle Warm Gold Medallion Ring inside 66dp Adaptive Safe Zone -->
+    <path
+        android:fillColor="#16D4AF37"
+        android:strokeColor="#66D4AF37"
+        android:strokeWidth="1.6"
+        android:pathData="M54,24A30,30 0,1 1,53.99 24Z" />
+
+    <!-- Royal Crown Cross Crest above Knight -->
+    <path
+        android:fillColor="#EBD17A"
+        android:pathData="M52.6,27.5h2.8v6.2h-2.8zM50.5,29.5h7v2.4h-7z" />
+
+    <!-- Original Sculpted Staunton Royal Knight Silhouette (strictly inside 33..77 viewport safe zone) -->
+    <path
+        android:fillColor="#D4AF37"
+        android:pathData="M37,74L71,74L71,78.5L37,78.5Z" />
+    <path
+        android:fillColor="#EBD17A"
+        android:pathData="M40,69.5L68,69.5L70,73L38,73Z" />
+    <path
+        android:fillColor="#D4AF37"
+        android:pathData="M42,67.5C42,59 46.5,54.5 50.5,50.5C47.5,50.5 43.2,52.2 39.5,54.2L36.5,49.5C39.2,44.2 44.5,38.5 52,35.8L54.5,32.2L58.2,35.8C64.8,37.8 69.2,44.2 69.2,53.5C69.2,59.5 67.4,64.2 66,67.5Z" />
+
+    <!-- Chiselled Obsidian Eye & Mane Detail -->
+    <path
+        android:fillColor="#0B0E14"
+        android:pathData="M48.5,43.2A1.8,1.8 0,1 1,48.49 43.2Z" />
+    <path
+        android:fillColor="#0B0E14"
+        android:pathData="M60.5,40.5C63.8,44.2 65.2,50.2 64.2,58.5L62.2,58.2C63,50.8 61.8,45.5 58.8,41.8Z" />
+</vector>
