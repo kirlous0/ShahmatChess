@@ -44,7 +44,8 @@ data class FullGameReviewReport(
     val evalGraphWhitePawns: List<Float>, // One value per ply [-10f .. +10f]
     val criticalMoments: List<CriticalMoment>,
     val coachNarrativeEn: String,
-    val coachNarrativeAr: String
+    val coachNarrativeAr: String,
+    val moveTimesMs: List<Long> = emptyList()
 )
 
 /**
@@ -62,6 +63,7 @@ class GameReviewEngine(
         existingClassifications: List<ClassifiedMove>? = null,
         reviewDepth: Int = 10,
         referenceOpponentElo: Int = 1500,
+        moveTimesMs: List<Long> = emptyList(),
         onProgress: (Int, Int) -> Unit = { _, _ -> }
     ): FullGameReviewReport {
         val boards = mutableListOf<ChessBoard>()
@@ -153,7 +155,8 @@ class GameReviewEngine(
             evalGraphWhitePawns = evalGraph,
             criticalMoments = criticalMoments,
             coachNarrativeEn = narrativeEn,
-            coachNarrativeAr = narrativeAr
+            coachNarrativeAr = narrativeAr,
+            moveTimesMs = moveTimesMs
         )
     }
 

@@ -1,35 +1,52 @@
-name: SHAHMAT Android CI
+name: SHAHMAT Android v2.0 CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "feat/**" ]
   pull_request:
     branches: [ "main" ]
 
 jobs:
-  build-and-test:
+  build-test-and-verify-offline:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '21'
+          java-version: '17'
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run Unit Tests across all modules
+      - name: Security Gate — Verify Zero Committed Keystores or Signing Secrets
+        run: |
+          if find . -maxdepth 3 \( -name "*.jks" -o -name "*.keystore" \) | grep -q .; then
+            echo "ERROR: Keystore file detected in repository!"
+            exit 1
+          fi
+
+      - name: Run Unit & Dataset Verification Tests across all 14 modules
         run: ./gradlew :chess-core:test testDebugUnitTest --no-daemon
 
-      - name: Assemble Debug APK (Stockfish 17 NDK + Compose)
+      - name: Assemble Debug APK (Stockfish 17 NDK + Compose Material 3)
         run: ./gradlew :app:assembleDebug --no-daemon
 
-      - name: Upload Debug APK Artifact
+      - name: Offline Privacy Gate — Verify ZERO Network Permissions in Merged APK
+        run: |
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1)
+          PERMS=$("$AAPT2" dump permissions app/build/outputs/apk/debug/app-debug.apk)
+          echo "$PERMS"
+          if echo "$PERMS" | grep -qE "android.permission.INTERNET|android.permission.ACCESS_NETWORK_STATE"; then
+            echo "ERROR: Network permission leaked into offline APK!"
+            exit 1
+          fi
+
+      - name: Upload SHAHMAT v2.0 Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SHAHMAT-debug-apk
+          name: SHAHMAT-v2.0.0-offline-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk

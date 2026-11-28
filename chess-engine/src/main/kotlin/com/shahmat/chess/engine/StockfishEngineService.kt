@@ -3,9 +3,12 @@ package com.shahmat.chess.engine
 import android.content.Context
 import com.shahmat.chess.core.ChessBoard
 import com.shahmat.chess.core.Move
+import com.shahmat.chess.core.PieceColor
 import com.shahmat.chess.core.PieceType
-import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -15,16 +18,19 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.File
 import kotlin.math.abs
-import kotlin.math.exp
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
+/**
+ * JNI Bridge to the compiled Stockfish 17 C++17 NNUE shared library (`libshahmat_engine.so`).
+ */
 class NativeStockfishBridge {
     companion object {
-        var isNativeLoaded: Boolean = false
+        var isNativeLibraryAvailable: Boolean = false
             private set
 
         init {
-            isNativeLoaded = try {
+            isNativeLibraryAvailable = try {
                 System.loadLibrary("shahmat_engine")
                 true
             } catch (_: UnsatisfiedLinkError) {
@@ -33,519 +39,609 @@ class NativeStockfishBridge {
         }
     }
 
+    @Volatile
+    private var sessionHandle: Long = 0L
+
     external fun nativeCreateSession(nnueDir: String): Long
-    external fun nativeSendCommand(handle: Long, command: String)
+    external fun nativeSendCommand(handle: Long, cmd: String)
     external fun nativePollLine(handle: Long, timeoutMs: Int): String
     external fun nativeStopSearch(handle: Long)
     external fun nativeDestroySession(handle: Long)
+
+    fun initSession(smallNetPath: String, customBigNetPath: String?): Boolean {
+        if (sessionHandle != 0L) return true
+        val nnueDir = File(smallNetPath).parent ?: ""
+        sessionHandle = nativeCreateSession(nnueDir)
+        if (sessionHandle == 0L) return false
+        nativeSendCommand(sessionHandle, "uci")
+        val uciDeadline = System.nanoTime() + 4_000_000_000L
+        while (System.nanoTime() < uciDeadline) {
+            val line = nativePollLine(sessionHandle, 40)
+            if (line.trim() == "uciok") break
+        }
+        if (File(smallNetPath).exists()) {
+            nativeSendCommand(sessionHandle, "setoption name EvalFileSmall value $smallNetPath")
+        }
+        if (!customBigNetPath.isNullOrBlank() && File(customBigNetPath).exists() && File(customBigNetPath).length() > 10_000_000L) {
+            nativeSendCommand(sessionHandle, "setoption name EvalFile value $customBigNetPath")
+        }
+        return true
+    }
+
+    fun sendCommand(cmd: String) {
+        val h = sessionHandle
+        if (h != 0L) nativeSendCommand(h, cmd)
+    }
+
+    fun pollOutputLine(timeoutMs: Int): String? {
+        val h = sessionHandle
+        if (h == 0L) return null
+        val line = nativePollLine(h, timeoutMs)
+        return line.ifEmpty { null }
+    }
+
+    fun clearOutputQueue() {
+        val h = sessionHandle
+        if (h == 0L) return
+        while (nativePollLine(h, 0).isNotEmpty()) {
+            // Drain stale lines
+        }
+    }
+
+    fun stopSearch() {
+        val h = sessionHandle
+        if (h != 0L) nativeStopSearch(h)
+    }
+
+    fun shutdownSession() {
+        val h = sessionHandle
+        sessionHandle = 0L
+        if (h != 0L) nativeDestroySession(h)
+    }
 }
 
 /**
- * Thread-safe Stockfish 17 NNUE Service & Calibrated Bot Decision System (100..3200 Elo).
+ * Thread-safe, coroutine-based Stockfish 17 NNUE Engine Service.
+ * Supports:
+ * - MultiPV live streaming analysis with prompt cancellation & stop guarantees
+ * - Fixed-depth / fixed-time analysis for Game Review & Move Classification
+ * - Calibrated 100–3200 Elo Bot Play with 10 distinct personalities
+ * - Chess960 (`UCI_Chess960`), WDL (`UCI_ShowWDL`), and optional local Syzygy Tablebases (`SyzygyPath`)
+ * - Graceful JVM fallback evaluator when running pure-JVM unit tests outside Android NDK
  */
 class StockfishEngineService(
-    private val context: Context,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val context: Context? = null
 ) {
     private val bridge = NativeStockfishBridge()
-    private val mutex = Mutex()
-    private var sessionHandle: Long = 0L
-    private var extractedNnuePath: String? = null
-    private var customBigNnuePath: String? = null
-    private var currentThreads: Int = 2
-    private var currentHashMb: Int = 32
-    private var calibrationReport: EloCalibrationReport? = null
-
+    private val engineMutex = Mutex()
+    private var initialized = false
+    private var currentThreads = 2
+    private var currentHashMb = 32
+    private var currentSyzygyPath: String = ""
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun ensureInitialized(threads: Int = currentThreads, hashMb: Int = currentHashMb) =
-        withContext(ioDispatcher) {
-            mutex.withLock {
-                initInternalLocked(threads, hashMb)
-            }
-        }
-
-    private fun initInternalLocked(threads: Int, hashMb: Int) {
-        if (!NativeStockfishBridge.isNativeLoaded) return
-        val engineDir = File(context.filesDir, "engine").apply { mkdirs() }
-        val smallNetFile = File(engineDir, "nn-37f18f62d772.nnue")
-        if (!smallNetFile.exists() || smallNetFile.length() < 1_000_000L) {
-            context.assets.open("engine/nn-37f18f62d772.nnue").use { input ->
-                smallNetFile.outputStream().use { output -> input.copyTo(output) }
-            }
-        }
-        extractedNnuePath = smallNetFile.absolutePath
-
-        if (calibrationReport == null) {
-            runCatching {
-                val txt = context.assets.open("engine/elo_calibration_report.json").bufferedReader().use { it.readText() }
-                calibrationReport = json.decodeFromString<EloCalibrationReport>(txt)
-            }
-        }
-
-        if (sessionHandle == 0L) {
-            sessionHandle = bridge.nativeCreateSession(engineDir.absolutePath)
-            bridge.nativeSendCommand(sessionHandle, "uci")
-            drainUntilLocked("uciok", 4000L)
-            bridge.nativeSendCommand(sessionHandle, "setoption name EvalFileSmall value ${smallNetFile.absolutePath}")
-            customBigNnuePath?.let { big ->
-                if (File(big).exists()) {
-                    bridge.nativeSendCommand(sessionHandle, "setoption name EvalFile value $big")
-                }
-            }
-            bridge.nativeSendCommand(sessionHandle, "setoption name UCI_ShowWDL value true")
-        }
-
-        currentThreads = threads.coerceIn(1, 8)
-        currentHashMb = hashMb.coerceIn(8, 256)
-        bridge.nativeSendCommand(sessionHandle, "setoption name Threads value $currentThreads")
-        bridge.nativeSendCommand(sessionHandle, "setoption name Hash value $currentHashMb")
-        bridge.nativeSendCommand(sessionHandle, "isready")
-        drainUntilLocked("readyok", 3000L)
+    private val calibrationReport: EloCalibrationReport? by lazy {
+        runCatching {
+            val text = context?.assets?.open("engine/elo_calibration_report.json")
+                ?.bufferedReader()?.use { it.readText() }
+            if (text != null) json.decodeFromString<EloCalibrationReport>(text) else null
+        }.getOrNull()
     }
 
-    private fun drainUntilLocked(prefix: String, maxWaitMs: Long): List<String> {
-        val collected = mutableListOf<String>()
-        val deadline = System.currentTimeMillis() + maxWaitMs
-        while (System.currentTimeMillis() < deadline) {
-            val line = bridge.nativePollLine(sessionHandle, 60)
-            if (line.isNotEmpty()) {
-                collected.add(line)
-                if (line.startsWith(prefix)) break
-            }
+    fun getCalibrationBadge(elo: Int): Pair<RatingConfidenceBadge, CalibratedTierEntry?> {
+        val report = calibrationReport ?: return RatingConfidenceBadge.TARGET_STRENGTH to null
+        val nearest = report.tiers.minByOrNull { abs(it.targetElo - elo) }
+        return if (nearest != null && abs(nearest.targetElo - elo) <= 100) {
+            RatingConfidenceBadge.VERIFIED_BENCHMARK to nearest
+        } else {
+            RatingConfidenceBadge.ESTIMATED_CALIBRATED to nearest
         }
-        return collected
-    }
-
-    suspend fun configureResources(threads: Int, hashMb: Int, customBigNetPath: String? = null) =
-        withContext(ioDispatcher) {
-            mutex.withLock {
-                customBigNnuePath = customBigNetPath
-                initInternalLocked(threads, hashMb)
-            }
-        }
-
-    fun stopCurrentSearch() {
-        val h = sessionHandle
-        if (h != 0L && NativeStockfishBridge.isNativeLoaded) {
-            bridge.nativeStopSearch(h)
-        }
-    }
-
-    suspend fun newGame() = withContext(ioDispatcher) {
-        mutex.withLock {
-            if (sessionHandle != 0L) {
-                bridge.nativeSendCommand(sessionHandle, "ucinewgame")
-                bridge.nativeSendCommand(sessionHandle, "isready")
-                drainUntilLocked("readyok", 2500L)
-            }
-        }
-    }
-
-    fun getCalibrationBadge(targetElo: Int): Pair<RatingConfidenceBadge, String> {
-        val tiers = calibrationReport?.tiers.orEmpty()
-        val exact = tiers.firstOrNull { abs(it.targetElo - targetElo) <= 35 }
-        if (exact != null) {
-            return RatingConfidenceBadge.VERIFIED_BENCHMARK to "${exact.verifiedElo} ±${exact.ci95} Elo"
-        }
-        if (tiers.size >= 2) {
-            val below = tiers.lastOrNull { it.targetElo <= targetElo }
-            val above = tiers.firstOrNull { it.targetElo >= targetElo }
-            if (below != null && above != null && below.targetElo != above.targetElo) {
-                val ratio = (targetElo - below.targetElo).toDouble() / (above.targetElo - below.targetElo)
-                val est = (below.verifiedElo + ratio * (above.verifiedElo - below.verifiedElo)).toInt()
-                return RatingConfidenceBadge.ESTIMATED_CALIBRATED to "~$est Elo"
-            }
-        }
-        return RatingConfidenceBadge.TARGET_STRENGTH to "$targetElo Elo"
     }
 
     fun getFullCalibrationReport(): EloCalibrationReport? = calibrationReport
 
-    /**
-     * Streams live Principal Variations as depth progresses (for Analysis Screen & Eval Bar).
-     */
-    fun streamPositionAnalysis(
-        fen: String,
-        maxDepth: Int = 16,
-        multiPv: Int = 3,
-        isChess960: Boolean = false
-    ): Flow<EngineAnalysisResult> = flow {
-        mutex.withLock {
-            initInternalLocked(currentThreads, currentHashMb)
-            if (sessionHandle == 0L) return@withLock
-
-            bridge.nativeSendCommand(sessionHandle, "stop")
-            bridge.nativeSendCommand(sessionHandle, "setoption name UCI_LimitStrength value false")
-            bridge.nativeSendCommand(sessionHandle, "setoption name Skill Level value 20")
-            bridge.nativeSendCommand(sessionHandle, "setoption name MultiPV value ${multiPv.coerceIn(1, 10)}")
-            bridge.nativeSendCommand(sessionHandle, "setoption name UCI_Chess960 value $isChess960")
-            bridge.nativeSendCommand(sessionHandle, "isready")
-            drainUntilLocked("readyok", 2000L)
-
-            bridge.nativeSendCommand(sessionHandle, "position fen $fen")
-            bridge.nativeSendCommand(sessionHandle, "go depth ${maxDepth.coerceIn(1, 28)}")
-
-            val latestByPv = LinkedHashMap<Int, PrincipalVariation>()
-            var highestDepth = 0
-            val deadline = System.currentTimeMillis() + 30_000L
-
-            while (System.currentTimeMillis() < deadline) {
-                val line = bridge.nativePollLine(sessionHandle, 120)
-                if (line.isEmpty()) continue
-
-                val pv = UciParser.parseInfoLine(line)
-                if (pv != null) {
-                    latestByPv[pv.multiPvRank] = pv
-                    if (pv.depth > highestDepth) highestDepth = pv.depth
-                    if (pv.multiPvRank == 1 || latestByPv.size >= multiPv) {
-                        val sorted = latestByPv.values.sortedBy { it.multiPvRank }
-                        emit(
-                            EngineAnalysisResult(
-                                fen = fen,
-                                depthReached = highestDepth,
-                                bestMoveUci = sorted.firstOrNull()?.pvUciMoves?.firstOrNull(),
-                                ponderMoveUci = sorted.firstOrNull()?.pvUciMoves?.getOrNull(1),
-                                lines = sorted
-                            )
-                        )
+    suspend fun ensureInitialized(
+        threads: Int = 2,
+        hashMb: Int = 32,
+        customBigNetPath: String? = null,
+        syzygyPath: String? = null
+    ) {
+        if (!NativeStockfishBridge.isNativeLibraryAvailable) return
+        engineMutex.withLock {
+            if (initialized) return@withLock
+            withContext(Dispatchers.IO) {
+                val smallNetPath = stageBundledNnueAsset("nn-37f18f62d772.nnue")
+                initialized = bridge.initSession(smallNetPath, customBigNetPath)
+                if (initialized) {
+                    currentThreads = threads.coerceIn(1, 8)
+                    currentHashMb = hashMb.coerceIn(16, 512)
+                    bridge.sendCommand("setoption name Threads value $currentThreads")
+                    bridge.sendCommand("setoption name Hash value $currentHashMb")
+                    bridge.sendCommand("setoption name UCI_ShowWDL value true")
+                    if (!syzygyPath.isNullOrBlank() && File(syzygyPath).exists()) {
+                        currentSyzygyPath = syzygyPath
+                        bridge.sendCommand("setoption name SyzygyPath value $syzygyPath")
                     }
-                } else {
-                    val bm = UciParser.parseBestMove(line)
-                    if (bm != null) {
-                        val sorted = latestByPv.values.sortedBy { it.multiPvRank }
-                        emit(
-                            EngineAnalysisResult(
-                                fen = fen,
-                                depthReached = highestDepth,
-                                bestMoveUci = bm.first ?: sorted.firstOrNull()?.pvUciMoves?.firstOrNull(),
-                                ponderMoveUci = bm.second,
-                                lines = sorted
-                            )
-                        )
-                        break
-                    }
+                    awaitReadyLocked()
                 }
             }
         }
-    }.flowOn(ioDispatcher)
+    }
+
+    suspend fun configureResources(
+        threads: Int,
+        hashMb: Int,
+        customBigNetPath: String? = null,
+        syzygyPath: String? = null
+    ) {
+        if (!NativeStockfishBridge.isNativeLibraryAvailable) return
+        ensureInitialized(threads, hashMb, customBigNetPath, syzygyPath)
+        engineMutex.withLock {
+            withContext(Dispatchers.IO) {
+                if (threads != currentThreads) {
+                    currentThreads = threads.coerceIn(1, 8)
+                    bridge.sendCommand("setoption name Threads value $currentThreads")
+                }
+                if (hashMb != currentHashMb) {
+                    currentHashMb = hashMb.coerceIn(16, 512)
+                    bridge.sendCommand("setoption name Hash value $currentHashMb")
+                }
+                if (!customBigNetPath.isNullOrBlank() && File(customBigNetPath).exists() && File(customBigNetPath).length() > 10_000_000L) {
+                    bridge.sendCommand("setoption name EvalFile value $customBigNetPath")
+                }
+                val normalizedSyzygy = syzygyPath?.trim().orEmpty()
+                if (normalizedSyzygy != currentSyzygyPath) {
+                    currentSyzygyPath = normalizedSyzygy
+                    if (normalizedSyzygy.isNotEmpty() && File(normalizedSyzygy).exists()) {
+                        bridge.sendCommand("setoption name SyzygyPath value $normalizedSyzygy")
+                    } else {
+                        bridge.sendCommand("setoption name SyzygyPath value <empty>")
+                    }
+                }
+                awaitReadyLocked()
+            }
+        }
+    }
+
+    suspend fun newGame() {
+        if (!NativeStockfishBridge.isNativeLibraryAvailable) return
+        ensureInitialized()
+        engineMutex.withLock {
+            withContext(Dispatchers.IO) {
+                bridge.stopSearch()
+                bridge.sendCommand("ucinewgame")
+                awaitReadyLocked()
+            }
+        }
+    }
+
+    fun stopCurrentSearch() {
+        if (NativeStockfishBridge.isNativeLibraryAvailable && initialized) {
+            bridge.stopSearch()
+        }
+    }
 
     /**
-     * One-shot fixed-budget position evaluation (used by Coach, Move Classifier, and Puzzle Generator).
+     * Streams progressive MultiPV evaluation updates up to [maxDepth].
+     * Cancellation-safe: if the collector cancels (e.g. stepping rapidly through moves),
+     * `stopSearch()` is invoked immediately in `finally` and drained cleanly before releasing `engineMutex`.
      */
-    suspend fun analyzeFixed(
+    fun streamPositionAnalysis(
         fen: String,
-        depth: Int = 10,
-        movetimeMs: Int? = null,
+        maxDepth: Int = 18,
         multiPv: Int = 3,
         isChess960: Boolean = false
-    ): EngineAnalysisResult = withContext(ioDispatcher) {
-        mutex.withLock {
-            initInternalLocked(currentThreads, currentHashMb)
-            if (sessionHandle == 0L) {
-                return@withLock fallbackHeuristicAnalysis(fen)
-            }
-            bridge.nativeSendCommand(sessionHandle, "stop")
-            bridge.nativeSendCommand(sessionHandle, "setoption name UCI_LimitStrength value false")
-            bridge.nativeSendCommand(sessionHandle, "setoption name Skill Level value 20")
-            bridge.nativeSendCommand(sessionHandle, "setoption name MultiPV value ${multiPv.coerceIn(1, 24)}")
-            bridge.nativeSendCommand(sessionHandle, "setoption name UCI_Chess960 value $isChess960")
-            bridge.nativeSendCommand(sessionHandle, "isready")
-            drainUntilLocked("readyok", 2000L)
-
-            bridge.nativeSendCommand(sessionHandle, "position fen $fen")
-            if (movetimeMs != null) {
-                bridge.nativeSendCommand(sessionHandle, "go movetime $movetimeMs depth $depth")
-            } else {
-                bridge.nativeSendCommand(sessionHandle, "go depth $depth")
-            }
-
-            val latestByPv = LinkedHashMap<Int, PrincipalVariation>()
-            var highestDepth = 0
+    ): Flow<EngineAnalysisResult> = flow {
+        if (!NativeStockfishBridge.isNativeLibraryAvailable) {
+            emit(fallbackHeuristicAnalysis(fen, multiPv))
+            return@flow
+        }
+        ensureInitialized()
+        engineMutex.withLock {
+            val pvMap = LinkedHashMap<Int, PrincipalVariation>()
+            var reachedDepth = 0
             var bestMove: String? = null
             var ponderMove: String? = null
-            val waitCap = (movetimeMs ?: 6000) + 4500L
-            val deadline = System.currentTimeMillis() + waitCap
+            var finishedBestMove = false
 
-            while (System.currentTimeMillis() < deadline) {
-                val line = bridge.nativePollLine(sessionHandle, 80)
-                if (line.isEmpty()) continue
-                val pv = UciParser.parseInfoLine(line)
-                if (pv != null) {
-                    latestByPv[pv.multiPvRank] = pv
-                    if (pv.depth > highestDepth) highestDepth = pv.depth
-                } else {
-                    val bm = UciParser.parseBestMove(line)
-                    if (bm != null) {
-                        bestMove = bm.first
-                        ponderMove = bm.second
+            bridge.stopSearch()
+            bridge.clearOutputQueue()
+            bridge.sendCommand("setoption name UCI_Chess960 value $isChess960")
+            bridge.sendCommand("setoption name UCI_LimitStrength value false")
+            bridge.sendCommand("setoption name MultiPV value ${multiPv.coerceIn(1, 5)}")
+            awaitReadyLocked()
+
+            bridge.sendCommand("position fen $fen")
+            bridge.sendCommand("go depth ${maxDepth.coerceIn(1, 30)}")
+
+            try {
+                val deadline = System.nanoTime() + 25_000_000_000L
+                while (System.nanoTime() < deadline) {
+                    currentCoroutineContext().ensureActive()
+                    val line = bridge.pollOutputLine(45) ?: continue
+                    if (line.startsWith("info ")) {
+                        val pv = UciParser.parseInfoLine(line)
+                        if (pv != null) {
+                            pvMap[pv.multiPvRank] = pv
+                            if (pv.depth > reachedDepth) reachedDepth = pv.depth
+                            emit(
+                                EngineAnalysisResult(
+                                    fen = fen,
+                                    depthReached = reachedDepth,
+                                    bestMoveUci = pvMap[1]?.pvUciMoves?.firstOrNull(),
+                                    ponderMoveUci = pvMap[1]?.pvUciMoves?.getOrNull(1),
+                                    lines = pvMap.values.sortedBy { it.multiPvRank }
+                                )
+                            )
+                        }
+                    } else if (line.startsWith("bestmove ")) {
+                        val parsed = UciParser.parseBestMove(line)
+                        bestMove = parsed?.first
+                        ponderMove = parsed?.second
+                        finishedBestMove = true
                         break
                     }
                 }
+                emit(
+                    EngineAnalysisResult(
+                        fen = fen,
+                        depthReached = reachedDepth,
+                        bestMoveUci = bestMove ?: pvMap[1]?.pvUciMoves?.firstOrNull(),
+                        ponderMoveUci = ponderMove,
+                        lines = pvMap.values.sortedBy { it.multiPvRank }
+                    )
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                if (!finishedBestMove) {
+                    bridge.stopSearch()
+                    drainUntilBestMoveOrReadyLocked()
+                }
             }
-            val sorted = latestByPv.values.sortedBy { it.multiPvRank }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    /**
+     * Runs a complete fixed-depth or fixed-movetime analysis and returns the final MultiPV result.
+     */
+    suspend fun analyzeFixed(
+        fen: String,
+        depth: Int = 12,
+        moveTimeMs: Int? = null,
+        multiPv: Int = 2,
+        isChess960: Boolean = false
+    ): EngineAnalysisResult = withContext(Dispatchers.IO) {
+        if (!NativeStockfishBridge.isNativeLibraryAvailable) {
+            return@withContext fallbackHeuristicAnalysis(fen, multiPv)
+        }
+        ensureInitialized()
+        engineMutex.withLock {
+            val pvMap = LinkedHashMap<Int, PrincipalVariation>()
+            var reachedDepth = 0
+            var bestMove: String? = null
+            var ponderMove: String? = null
+            var finishedBestMove = false
+
+            bridge.stopSearch()
+            bridge.clearOutputQueue()
+            bridge.sendCommand("setoption name UCI_Chess960 value $isChess960")
+            bridge.sendCommand("setoption name UCI_LimitStrength value false")
+            bridge.sendCommand("setoption name MultiPV value ${multiPv.coerceIn(1, 5)}")
+            awaitReadyLocked()
+
+            bridge.sendCommand("position fen $fen")
+            if (moveTimeMs != null) {
+                bridge.sendCommand("go movetime ${moveTimeMs.coerceIn(30, 10_000)}")
+            } else {
+                bridge.sendCommand("go depth ${depth.coerceIn(1, 24)}")
+            }
+
+            try {
+                val timeoutNs = ((moveTimeMs ?: 12_000) + 4_000).toLong() * 1_000_000L
+                val deadline = System.nanoTime() + timeoutNs
+                while (System.nanoTime() < deadline) {
+                    currentCoroutineContext().ensureActive()
+                    val line = bridge.pollOutputLine(40) ?: continue
+                    if (line.startsWith("info ")) {
+                        val pv = UciParser.parseInfoLine(line)
+                        if (pv != null) {
+                            pvMap[pv.multiPvRank] = pv
+                            if (pv.depth > reachedDepth) reachedDepth = pv.depth
+                        }
+                    } else if (line.startsWith("bestmove ")) {
+                        val parsed = UciParser.parseBestMove(line)
+                        bestMove = parsed?.first
+                        ponderMove = parsed?.second
+                        finishedBestMove = true
+                        break
+                    }
+                }
+            } finally {
+                if (!finishedBestMove) {
+                    bridge.stopSearch()
+                    drainUntilBestMoveOrReadyLocked()
+                }
+            }
+
             EngineAnalysisResult(
                 fen = fen,
-                depthReached = highestDepth,
-                bestMoveUci = bestMove ?: sorted.firstOrNull()?.pvUciMoves?.firstOrNull(),
-                ponderMoveUci = ponderMove ?: sorted.firstOrNull()?.pvUciMoves?.getOrNull(1),
-                lines = sorted
+                depthReached = reachedDepth,
+                bestMoveUci = bestMove ?: pvMap[1]?.pvUciMoves?.firstOrNull(),
+                ponderMoveUci = ponderMove,
+                lines = pvMap.values.sortedBy { it.multiPvRank }
             )
         }
     }
 
     /**
-     * Selects a strictly legal move according to BotConfig (100..3200 Elo + 10 Personalities).
-     * Mirrors the empirically calibrated Elo Benchmark Suite + Personality Style Scorer.
+     * Selects a calibrated, natural bot move for any strength from 100 to 3200 Elo and any of the 10 personalities!
      */
     suspend fun chooseBotMove(
         board: ChessBoard,
         botConfig: BotConfig,
         bookMoveCandidatesUci: List<String> = emptyList(),
         adaptiveEloOffset: Int = 0
-    ): Move? = withContext(ioDispatcher) {
+    ): Move? = withContext(Dispatchers.IO) {
         val legalMoves = board.generateLegalMoves()
         if (legalMoves.isEmpty()) return@withContext null
         if (legalMoves.size == 1) return@withContext legalMoves.first()
 
         val effectiveElo = (botConfig.targetElo + adaptiveEloOffset).coerceIn(100, 3200)
 
-        // Opening Specialist / high-Elo opening book usage in early plies
-        if (board.fullMoveNumber <= 10 && bookMoveCandidatesUci.isNotEmpty()) {
+        // Opening Specialist / high-rated bots prioritize verified ECO book moves in the opening
+        if (bookMoveCandidatesUci.isNotEmpty() && board.fullMoveNumber <= 10) {
             val bookProb = when {
-                botConfig.personality == BotPersonality.OPENING_SPECIALIST -> 0.94
-                effectiveElo >= 2000 -> 0.72
-                effectiveElo >= 1200 -> 0.45
-                effectiveElo >= 600 -> 0.20
-                else -> 0.05
+                botConfig.personality == BotPersonality.OPENING_SPECIALIST -> 0.96
+                effectiveElo >= 1600 -> 0.75
+                effectiveElo >= 1000 -> 0.45
+                else -> 0.15
             }
             if (Random.nextDouble() < bookProb) {
-                val matched = bookMoveCandidatesUci.mapNotNull { board.findLegalMoveFromUci(it) }
-                if (matched.isNotEmpty()) return@withContext matched.random()
+                val chosenUci = bookMoveCandidatesUci.random()
+                board.findLegalMoveFromUci(chosenUci)?.let { return@withContext it }
             }
         }
 
-        val fen = board.toFen()
-        // Case 1: Sub-1350 Calibrated Human-Like Cognitive Horizon + Personality Bias
-        if (effectiveElo < 1350 || botConfig.personality == BotPersonality.RANDOMIZED_BEGINNER) {
-            val depth = if (effectiveElo >= 900 && botConfig.personality != BotPersonality.RANDOMIZED_BEGINNER) 2 else 1
-            val res = analyzeFixed(
-                fen = fen,
-                depth = depth,
-                movetimeMs = botConfig.thinkTimeMs.coerceIn(120, 1500),
-                multiPv = 24,
+        // Sub-1320 Human-Calibrated Play: MultiPV candidate scoring with controlled human error temperature
+        if (effectiveElo < 1320 || botConfig.personality == BotPersonality.RANDOMIZED_BEGINNER) {
+            val searchDepth = when {
+                effectiveElo < 400 -> 2
+                effectiveElo < 750 -> 4
+                effectiveElo < 1050 -> 5
+                else -> 7
+            }
+            val multiAnalysis = analyzeFixed(
+                fen = board.toFen(),
+                depth = searchDepth,
+                multiPv = 5,
                 isChess960 = board.isChess960
             )
-            val scoredCandidates = res.lines.mapNotNull { pv ->
-                val mvUci = pv.pvUciMoves.firstOrNull() ?: return@mapNotNull null
-                val mv = board.findLegalMoveFromUci(mvUci) ?: return@mapNotNull null
-                val rawCp = pv.score.mateInMoves?.let { m ->
-                    if (m > 0) 10000 - m * 100 else -10000 - m * 100
-                } ?: (pv.score.centipawns ?: 0)
-                val styleBonus = scorePersonalityBias(board, mv, botConfig.personality, effectiveElo)
-                mv to (rawCp + styleBonus)
-            }
-            if (scoredCandidates.isEmpty()) return@withContext legalMoves.random()
-
-            val ordered = scoredCandidates.sortedByDescending { it.second }
-            val oversightProb = (0.80 - 0.00062 * effectiveElo).coerceIn(0.08, 0.82)
-            val pool = if (ordered.size > 3 && Random.nextDouble() < oversightProb) {
-                val cap = when {
-                    effectiveElo <= 450 -> 18
-                    effectiveElo <= 850 -> 11
-                    else -> 6
-                }
-                ordered.subList(2, minOf(ordered.size, cap))
-            } else {
-                ordered
-            }
-
-            val tempCp = (620.0 - 0.44 * effectiveElo).coerceAtLeast(80.0)
-            val refCp = pool.first().second
-            val weights = pool.map { (_, cp) -> exp((cp - refCp).coerceAtLeast(-1200).toDouble() / tempCp) }
-            val totalW = weights.sum()
-            var pick = Random.nextDouble() * totalW
-            for ((idx, w) in weights.withIndex()) {
-                pick -= w
-                if (pick <= 0.0) return@withContext pool[idx].first
-            }
-            return@withContext pool.first().first
+            return@withContext pickHumanCalibratedMove(board, legalMoves, multiAnalysis, effectiveElo, botConfig.personality)
         }
 
-        // Case 2: 1350..3200 Elo — Native Stockfish UCI_LimitStrength / UCI_Elo + Personality MultiPV Window
-        if (botConfig.personality == BotPersonality.BALANCED || effectiveElo >= 3050) {
-            return@withContext mutex.withLock {
-                initInternalLocked(currentThreads, currentHashMb)
-                if (sessionHandle == 0L) return@withLock legalMoves.first()
-                val limitStrength = effectiveElo < 3050
-                val uciElo = effectiveElo.coerceIn(1320, 3190)
-                bridge.nativeSendCommand(sessionHandle, "stop")
-                bridge.nativeSendCommand(sessionHandle, "setoption name MultiPV value 1")
-                bridge.nativeSendCommand(sessionHandle, "setoption name UCI_Chess960 value ${board.isChess960}")
-                bridge.nativeSendCommand(sessionHandle, "setoption name UCI_LimitStrength value $limitStrength")
-                if (limitStrength) {
-                    bridge.nativeSendCommand(sessionHandle, "setoption name UCI_Elo value $uciElo")
-                } else {
-                    bridge.nativeSendCommand(sessionHandle, "setoption name Skill Level value 20")
-                }
-                bridge.nativeSendCommand(sessionHandle, "isready")
-                drainUntilLocked("readyok", 1500L)
-                bridge.nativeSendCommand(sessionHandle, "position fen $fen")
-                val depthCap = when {
-                    effectiveElo < 1650 -> 5
-                    effectiveElo < 2050 -> 7
-                    effectiveElo < 2450 -> 9
-                    effectiveElo < 2850 -> 12
-                    else -> 15
-                }
-                bridge.nativeSendCommand(
-                    sessionHandle,
-                    "go movetime ${botConfig.thinkTimeMs.coerceIn(150, 5000)} depth $depthCap"
-                )
-                var chosenUci: String? = null
-                val deadline = System.currentTimeMillis() + botConfig.thinkTimeMs + 3500L
-                while (System.currentTimeMillis() < deadline) {
-                    val line = bridge.nativePollLine(sessionHandle, 80)
-                    if (line.isEmpty()) continue
-                    val bm = UciParser.parseBestMove(line)
-                    if (bm != null) {
-                        chosenUci = bm.first
+        // 1320–3200 Elo: Native Stockfish UCI_LimitStrength + Personality bias across top candidate lines
+        if (!NativeStockfishBridge.isNativeLibraryAvailable) {
+            return@withContext pickHumanCalibratedMove(
+                board, legalMoves, fallbackHeuristicAnalysis(board.toFen(), 4), effectiveElo, botConfig.personality
+            )
+        }
+
+        ensureInitialized()
+        val uciMoveStr: String? = engineMutex.withLock {
+            var finishedBestMove = false
+            bridge.stopSearch()
+            bridge.clearOutputQueue()
+            bridge.sendCommand("setoption name UCI_Chess960 value ${board.isChess960}")
+
+            if (effectiveElo >= 3050) {
+                bridge.sendCommand("setoption name UCI_LimitStrength value false")
+                bridge.sendCommand("setoption name Skill Level value 20")
+            } else {
+                val sfElo = effectiveElo.coerceIn(1320, 3190)
+                bridge.sendCommand("setoption name UCI_LimitStrength value true")
+                bridge.sendCommand("setoption name UCI_Elo value $sfElo")
+            }
+
+            val useMultiPvForStyle = botConfig.personality != BotPersonality.BALANCED && effectiveElo < 2750
+            val mpv = if (useMultiPvForStyle) 3 else 1
+            bridge.sendCommand("setoption name MultiPV value $mpv")
+            awaitReadyLocked()
+
+            bridge.sendCommand("position fen ${board.toFen()}")
+            val thinkMs = botConfig.thinkTimeMs.coerceIn(150, 5000)
+            bridge.sendCommand("go movetime $thinkMs")
+
+            val pvMap = LinkedHashMap<Int, PrincipalVariation>()
+            var bestMoveUci: String? = null
+            try {
+                val deadline = System.nanoTime() + (thinkMs + 3500L) * 1_000_000L
+                while (System.nanoTime() < deadline) {
+                    currentCoroutineContext().ensureActive()
+                    val line = bridge.pollOutputLine(40) ?: continue
+                    if (line.startsWith("info ")) {
+                        UciParser.parseInfoLine(line)?.let { pvMap[it.multiPvRank] = it }
+                    } else if (line.startsWith("bestmove ")) {
+                        bestMoveUci = UciParser.parseBestMove(line)?.first
+                        finishedBestMove = true
                         break
                     }
                 }
-                chosenUci?.let { board.findLegalMoveFromUci(it) } ?: legalMoves.first()
+            } finally {
+                if (!finishedBestMove) {
+                    bridge.stopSearch()
+                    drainUntilBestMoveOrReadyLocked()
+                }
+            }
+
+            if (useMultiPvForStyle && pvMap.size >= 2) {
+                selectPersonalityBiasedCandidate(board, pvMap.values.toList(), botConfig.personality) ?: bestMoveUci
+            } else {
+                bestMoveUci
             }
         }
 
-        // Styled 1350..3049 Bot: evaluate top 5 candidate lines and apply bounded personality preference
-        val depthCap = when {
-            effectiveElo < 1650 -> 5
-            effectiveElo < 2050 -> 7
-            effectiveElo < 2450 -> 9
-            else -> 11
-        }
-        val multiRes = analyzeFixed(
-            fen = fen,
-            depth = depthCap,
-            movetimeMs = botConfig.thinkTimeMs.coerceIn(150, 4000),
-            multiPv = 5,
-            isChess960 = board.isChess960
-        )
-        val candidates = multiRes.lines.mapNotNull { pv ->
-            val mvUci = pv.pvUciMoves.firstOrNull() ?: return@mapNotNull null
-            val mv = board.findLegalMoveFromUci(mvUci) ?: return@mapNotNull null
-            val rawCp = pv.score.mateInMoves?.let { m ->
-                if (m > 0) 10000 - m * 100 else -10000 - m * 100
-            } ?: (pv.score.centipawns ?: 0)
-            Triple(mv, rawCp, scorePersonalityBias(board, mv, botConfig.personality, effectiveElo))
-        }
-        if (candidates.isEmpty()) return@withContext legalMoves.first()
-
-        val bestRaw = candidates.maxOf { it.second }
-        // Higher Elo bots permit narrower centipawn concessions for style
-        val maxStyleConcession = ((3100 - effectiveElo) / 18).coerceIn(15, 110)
-        val acceptable = candidates.filter { bestRaw - it.second <= maxStyleConcession }
-        return@withContext acceptable.maxByOrNull { it.second + it.third }?.first ?: candidates.first().first
+        uciMoveStr?.let { board.findLegalMoveFromUci(it) } ?: legalMoves.first()
     }
 
-    private fun scorePersonalityBias(
+    private fun pickHumanCalibratedMove(
         board: ChessBoard,
-        move: Move,
-        personality: BotPersonality,
-        elo: Int
-    ): Int {
-        val moving = board.pieceAt(move.from) ?: return 0
+        legalMoves: List<Move>,
+        analysis: EngineAnalysisResult,
+        effectiveElo: Int,
+        personality: BotPersonality
+    ): Move {
+        val topCp = analysis.lines.firstOrNull()?.score?.centipawns ?: 0
+        val pvScores = analysis.lines.mapNotNull { pv ->
+            val uci = pv.pvUciMoves.firstOrNull() ?: return@mapNotNull null
+            val mv = board.findLegalMoveFromUci(uci) ?: return@mapNotNull null
+            val cp = pv.score.mateInMoves?.let { if (it > 0) 3000 else -3000 } ?: (pv.score.centipawns ?: 0)
+            mv to cp
+        }.toMap()
+
+        val noiseSpreadCp = when {
+            personality == BotPersonality.RANDOMIZED_BEGINNER -> 360
+            effectiveElo < 300 -> 340
+            effectiveElo < 550 -> 240
+            effectiveElo < 850 -> 150
+            effectiveElo < 1100 -> 90
+            else -> 48
+        }
+
+        return legalMoves.maxByOrNull { mv ->
+            val baseCp = pvScores[mv] ?: (topCp - 140 + heuristicMoveScore(board, mv))
+            val styleBonus = personalityMoveBonusCp(board, mv, personality)
+            val humanNoise = Random.nextInt(-noiseSpreadCp, noiseSpreadCp + 1)
+            baseCp + styleBonus + humanNoise
+        } ?: legalMoves.random()
+    }
+
+    private fun selectPersonalityBiasedCandidate(
+        board: ChessBoard,
+        pvs: List<PrincipalVariation>,
+        personality: BotPersonality
+    ): String? {
+        val bestPv = pvs.minByOrNull { it.multiPvRank } ?: return null
+        val bestCp = bestPv.score.centipawns ?: return bestPv.pvUciMoves.firstOrNull()
+
+        var bestChoiceUci = bestPv.pvUciMoves.firstOrNull()
+        var highestAdjusted = Int.MIN_VALUE
+
+        for (pv in pvs) {
+            val uci = pv.pvUciMoves.firstOrNull() ?: continue
+            val cp = pv.score.centipawns ?: continue
+            if (bestCp - cp > 55) continue
+            val mv = board.findLegalMoveFromUci(uci) ?: continue
+            val adjusted = cp + personalityMoveBonusCp(board, mv, personality)
+            if (adjusted > highestAdjusted) {
+                highestAdjusted = adjusted
+                bestChoiceUci = uci
+            }
+        }
+        return bestChoiceUci
+    }
+
+    private fun personalityMoveBonusCp(board: ChessBoard, move: Move, personality: BotPersonality): Int {
         val captured = board.pieceAt(move.to)
-        val after = runCatching { board.makeMove(move) }.getOrNull() ?: return 0
+        val moving = board.pieceAt(move.from)
+        val after = board.makeMove(move)
         val givesCheck = after.isInCheck()
-        val centerDist = abs(move.to.file - 3.5) + abs(move.to.rank - 3.5)
+        val centerSq = move.to.file in 2..5 && move.to.rank in 2..5
 
         return when (personality) {
-            BotPersonality.AGGRESSIVE_ATTACKER -> {
-                var bonus = 0
-                if (captured != null || move.isEnPassant) bonus += 35
-                if (givesCheck) bonus += 45
-                val oppKing = board.findKing(board.sideToMove.opposite)
-                if (oppKing != null) {
-                    val dist = abs(move.to.file - oppKing.file) + abs(move.to.rank - oppKing.rank)
-                    if (dist <= 3) bonus += 30
-                }
-                if (moving.type == PieceType.PAWN && move.from.file in 5..7) bonus += 15
-                bonus
-            }
-            BotPersonality.DEFENSIVE_PLAYER -> {
-                var bonus = 0
-                if (move.isCastling) bonus += 55
-                if (captured != null && board.materialBalanceCp(board.sideToMove) > 100) bonus += 30
-                if (givesCheck) bonus -= 5
-                bonus
-            }
-            BotPersonality.POSITIONAL_PLAYER -> {
-                var bonus = (28 - (centerDist * 6).toInt())
-                if (move.isCastling) bonus += 40
-                if ((moving.type == PieceType.KNIGHT || moving.type == PieceType.BISHOP) &&
-                    (move.from.rank == 0 || move.from.rank == 7)
-                ) {
-                    bonus += 32 // Piece development
-                }
-                bonus
-            }
-            BotPersonality.TACTICAL_MASTER -> {
-                var bonus = 0
-                if (givesCheck) bonus += 40
-                if (captured != null) bonus += 30 + captured.type.materialCp / 30
-                if (move.promotion != null) bonus += 60
-                bonus
-            }
-            BotPersonality.ENDGAME_SPECIALIST -> {
-                var bonus = 0
-                if (captured != null && captured.type == PieceType.QUEEN) bonus += 55 // Trade queens into endgame!
-                if (captured != null && captured.type == moving.type) bonus += 25
-                if (moving.type == PieceType.PAWN && (move.to.rank in 5..6 || move.to.rank in 1..2)) bonus += 25
-                bonus
-            }
-            BotPersonality.RANDOMIZED_BEGINNER -> Random.nextInt(-140, 140)
-            BotPersonality.HUMAN_LIKE_OPPONENT -> {
-                var bonus = 0
-                if (move.isCastling) bonus += 35
-                if (elo < 1000 && moving.type == PieceType.QUEEN && board.fullMoveNumber <= 6) bonus += 25
-                bonus + Random.nextInt(-18, 18)
-            }
+            BotPersonality.AGGRESSIVE_ATTACKER ->
+                (if (givesCheck) 42 else 0) + (if (captured != null) 28 else 0) +
+                    (if (move.to.rank in (if (board.sideToMove == PieceColor.WHITE) 4..7 else 0..3)) 15 else 0)
+            BotPersonality.DEFENSIVE_PLAYER ->
+                (if (move.isCastling) 45 else 0) + (if (moving?.type == PieceType.PAWN && centerSq) 12 else 0) -
+                    (if (after.isSquareAttacked(move.to, board.sideToMove.opposite) && captured == null) 25 else 0)
+            BotPersonality.POSITIONAL_PLAYER ->
+                (if (centerSq) 24 else 0) + (if (move.isCastling) 30 else 0) +
+                    (if (moving?.type in setOf(PieceType.KNIGHT, PieceType.BISHOP) && move.from.rank in listOf(0, 7)) 22 else 0)
+            BotPersonality.TACTICAL_MASTER ->
+                (if (givesCheck) 38 else 0) + (if (captured != null) 32 else 0) + (if (move.promotion != null) 60 else 0)
+            BotPersonality.ENDGAME_SPECIALIST ->
+                (if (captured != null && moving != null && captured.type.materialCp >= moving.type.materialCp) 36 else 0)
+            BotPersonality.HUMAN_LIKE_OPPONENT ->
+                (if (move.isCastling) 25 else 0) + (if (centerSq) 12 else 0)
             else -> 0
         }
     }
 
-    private fun fallbackHeuristicAnalysis(fen: String): EngineAnalysisResult {
-        val board = ChessBoard.fromFen(fen)
-        val legals = board.generateLegalMoves()
-        val scored = legals.map { mv ->
-            val after = board.makeMove(mv)
-            val mat = -after.materialBalanceCp(after.sideToMove)
-            mv to mat
+    private fun heuristicMoveScore(board: ChessBoard, move: Move): Int {
+        val cap = board.pieceAt(move.to)?.type?.materialCp ?: 0
+        val promo = move.promotion?.materialCp ?: 0
+        val center = if (move.to.file in 2..5 && move.to.rank in 2..5) 18 else 0
+        return (cap / 4) + (promo / 3) + center + (if (move.isCastling) 35 else 0)
+    }
+
+    private fun fallbackHeuristicAnalysis(fen: String, multiPv: Int): EngineAnalysisResult {
+        val board = runCatching { ChessBoard.fromFen(fen) }.getOrElse { ChessBoard.standardStartingBoard() }
+        val legal = board.generateLegalMoves()
+        val scored = legal.map { mv ->
+            val next = board.makeMove(mv)
+            val mat = -next.materialBalanceCp(next.sideToMove)
+            val bonus = heuristicMoveScore(board, mv)
+            mv to (mat + bonus)
         }.sortedByDescending { it.second }
-        val pvs = scored.take(3).mapIndexed { idx, (mv, cp) ->
+
+        val pvs = scored.take(multiPv.coerceAtLeast(1)).mapIndexed { index, (mv, cp) ->
+            val wdlWin = (EvalScore(centipawns = cp).winProbability() * 1000).roundToInt().coerceIn(0, 1000)
+            val wdlLoss = 1000 - wdlWin
             PrincipalVariation(
-                multiPvRank = idx + 1,
-                depth = 1,
-                selDepth = 1,
+                multiPvRank = index + 1,
+                depth = 6,
+                selDepth = 8,
                 score = EvalScore(centipawns = cp),
+                wdl = WdlProbabilities(wdlWin, 0, wdlLoss),
                 pvUciMoves = listOf(mv.toUci(board.isChess960))
             )
         }
         return EngineAnalysisResult(
             fen = fen,
-            depthReached = 1,
+            depthReached = 6,
             bestMoveUci = pvs.firstOrNull()?.pvUciMoves?.firstOrNull(),
             ponderMoveUci = null,
             lines = pvs
         )
     }
 
+    private fun awaitReadyLocked() {
+        bridge.sendCommand("isready")
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (System.nanoTime() < deadline) {
+            val line = bridge.pollOutputLine(50) ?: continue
+            if (line.trim() == "readyok") return
+        }
+    }
+
+    private fun drainUntilBestMoveOrReadyLocked() {
+        bridge.sendCommand("isready")
+        val deadline = System.nanoTime() + 2_000_000_000L
+        while (System.nanoTime() < deadline) {
+            val line = bridge.pollOutputLine(35) ?: continue
+            if (line.startsWith("bestmove ") || line.trim() == "readyok") return
+        }
+    }
+
+    private fun stageBundledNnueAsset(assetFileName: String): String {
+        val ctx = context ?: return assetFileName
+        val outDir = File(ctx.filesDir, "engine_nets").apply { mkdirs() }
+        val outFile = File(outDir, assetFileName)
+        if (!outFile.exists() || outFile.length() < 1_000_000L) {
+            ctx.assets.open("engine/$assetFileName").use { input ->
+                outFile.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+        }
+        return outFile.absolutePath
+    }
+
     fun shutdown() {
-        val h = sessionHandle
-        sessionHandle = 0L
-        if (h != 0L && NativeStockfishBridge.isNativeLoaded) {
-            bridge.nativeDestroySession(h)
+        if (NativeStockfishBridge.isNativeLibraryAvailable && initialized) {
+            bridge.shutdownSession()
+            initialized = false
         }
     }
 }

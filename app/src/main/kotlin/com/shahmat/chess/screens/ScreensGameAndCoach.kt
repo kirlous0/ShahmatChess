@@ -13,13 +13,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -32,26 +31,35 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Handshake
 import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -68,12 +76,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shahmat.chess.ActiveMatchState
 import com.shahmat.chess.AppScreenRoute
 import com.shahmat.chess.BoardEditorState
 import com.shahmat.chess.GameModeType
+import com.shahmat.chess.MatchHistoryReducer
 import com.shahmat.chess.ShahmatMainViewModel
 import com.shahmat.chess.classification.ClassifiedMove
 import com.shahmat.chess.coach.CoachExplanationLevel
@@ -89,14 +99,16 @@ import com.shahmat.chess.themes.PieceSetStyle
 import com.shahmat.chess.ui.BlindfoldVisibility
 import com.shahmat.chess.ui.ChessPieceRenderer.drawChessPiece
 import com.shahmat.chess.ui.InteractiveChessboard
+import com.shahmat.chess.ui.ShahmatLuxuryCard
 import com.shahmat.chess.ui.ShahmatPalette
+import com.shahmat.chess.ui.ShahmatPillBadge
 import com.shahmat.chess.ui.VerticalEvalBar
 import com.shahmat.chess.ui.moveCategoryColor
 
 /**
- * Main Game Screen & AI Coach Screen (Maximizes Board Real Estate + Full Controls + All 10 Coach Tools + Custom Position Editor).
+ * Professional Board-First In-Game Match UI & Hybrid AI Coach Screen (Part 6 & Part 8).
  */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun GameAndCoachScreen(
     vm: ShahmatMainViewModel,
@@ -109,7 +121,6 @@ fun GameAndCoachScreen(
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
 
-    // If mode is CUSTOM_POSITION, show the interactive Board Position Setup Editor!
     if (matchState.mode == GameModeType.CUSTOM_POSITION && matchState.moveHistory.isEmpty()) {
         CustomPositionEditorView(vm = vm, editorState = editorState, settings = settings)
         return
@@ -118,6 +129,8 @@ fun GameAndCoachScreen(
     var selectedClassifiedPopup by remember { mutableStateOf<ClassifiedMove?>(null) }
     var coachQuestionInput by remember { mutableStateOf("") }
     var confirmResignDialog by remember { mutableStateOf(false) }
+    var confirmDrawDialog by remember { mutableStateOf(false) }
+    var showMatchOptionsSheet by remember { mutableStateOf(false) }
 
     val latestPly = matchState.moveHistory.size - 1
     val latestClassified = if (settings.showLiveMoveClassification && latestPly >= 0) {
@@ -126,160 +139,228 @@ fun GameAndCoachScreen(
 
     val topColor = if (matchState.isBoardFlipped) PieceColor.WHITE else PieceColor.BLACK
     val bottomColor = topColor.opposite
+    val (whiteDisplayName, blackDisplayName) = remember(matchState, settings.playerName, isAr) {
+        MatchHistoryReducer.resolvePlayerNames(matchState, settings.playerName, isAr)
+    }
 
     Scaffold(
         topBar = {
-            ScreenHeader(
-                title = if (showDedicatedCoachPanel) {
-                    if (isAr) "المدرب الذكي AI Coach" else "AI Chess Coach"
-                } else {
-                    if (isAr) matchState.mode.titleAr else matchState.mode.titleEn
-                },
-                isArabic = isAr,
-                onBack = { vm.navigateBack() },
-                trailing = {
-                    Row {
-                        IconButton(onClick = {
-                            vm.updateSettings { it.copy(voiceCoachEnabled = !it.voiceCoachEnabled) }
-                        }) {
-                            Icon(
-                                Icons.Default.VolumeUp,
-                                contentDescription = "Voice Coach",
-                                tint = if (settings.voiceCoachEnabled) ShahmatPalette.RoyalGold else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        IconButton(onClick = {
-                            vm.openAnalysisBoard(fen = matchState.currentBoard.toFen())
-                        }) {
-                            Icon(Icons.Default.Analytics, contentDescription = "Analyze")
+            if (!matchState.isFullscreenBoard) {
+                ScreenHeader(
+                    title = if (showDedicatedCoachPanel) {
+                        if (isAr) "المدرب الذكي AI Coach" else "AI Chess Coach"
+                    } else {
+                        if (isAr) matchState.mode.titleAr else matchState.mode.titleEn
+                    },
+                    isArabic = isAr,
+                    onBack = { vm.navigateBack() },
+                    trailing = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { vm.toggleFullscreenBoard() }) {
+                                Icon(Icons.Default.Fullscreen, contentDescription = "Immersive Board")
+                            }
+                            IconButton(onClick = { vm.openAnalysisBoard(fen = matchState.currentBoard.toFen()) }) {
+                                Icon(Icons.Default.Analytics, contentDescription = "Analyze", tint = MaterialTheme.colorScheme.primary)
+                            }
+                            IconButton(onClick = { showMatchOptionsSheet = true }) {
+                                Icon(Icons.Default.MoreHoriz, contentDescription = "Match Options")
+                            }
                         }
                     }
-                }
-            )
+                )
+            }
         }
     ) { padding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                .padding(padding)
+                .let { if (matchState.isFullscreenBoard) it.statusBarsPadding() else it },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // 1. Top Opponent / Player Clock Strip
-            item {
-                PlayerClockStrip(
-                    name = playerDisplayName(matchState, topColor, settings.playerName, isAr),
-                    remainingMs = if (topColor == PieceColor.WHITE) matchState.whiteRemainingMs else matchState.blackRemainingMs,
-                    isActiveTurn = matchState.currentBoard.sideToMove == topColor && !matchState.effectiveTermination.isGameOver,
-                    isTimed = matchState.timeControl.isTimed,
-                    isThinking = matchState.isBotThinking && matchState.currentBoard.sideToMove == topColor,
-                    lastMoveTimeMs = matchState.moveTimeSpentMs.lastOrNull()
-                )
-            }
-
-            // 2. Maximized Interactive Chessboard + Live Eval Bar
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (settings.showEvalBar) {
-                        VerticalEvalBar(
-                            evalWhitePerspective = matchState.liveEvalWhite,
-                            isFlipped = matchState.isBoardFlipped,
-                            modifier = Modifier
-                                .height(330.dp)
-                                .padding(end = 4.dp)
-                        )
+            // Immersive Exit Bar when in Fullscreen Mode
+            if (matchState.isFullscreenBoard) {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ShahmatPillBadge(text = "${matchState.mode.titleEn} • ${matchState.timeControl.label}")
+                        IconButton(onClick = { vm.toggleFullscreenBoard() }) {
+                            Icon(Icons.Default.FullscreenExit, contentDescription = "Exit Fullscreen", tint = MaterialTheme.colorScheme.primary)
+                        }
                     }
-
-                    InteractiveChessboard(
-                        board = matchState.currentBoard,
-                        onMoveSelected = { mv -> vm.onUserBoardMove(mv) },
-                        modifier = Modifier.weight(1f),
-                        isFlipped = matchState.isBoardFlipped,
-                        interactionEnabled = !matchState.effectiveTermination.isGameOver && !matchState.isPaused,
-                        boardTheme = BoardThemePreset.fromId(settings.boardThemeId),
-                        customLightSquare = Color(settings.customLightSquareArgb),
-                        customDarkSquare = Color(settings.customDarkSquareArgb),
-                        customWhitePiece = Color(settings.customWhitePieceArgb),
-                        customBlackPiece = Color(settings.customBlackPieceArgb),
-                        pieceSetStyle = PieceSetStyle.fromId(settings.pieceSetId),
-                        pieceScale = settings.pieceScale,
-                        borderDp = settings.borderThicknessDp,
-                        animationSpeedFactor = settings.animationSpeedFactor,
-                        showLegalMoves = settings.showLegalMoves,
-                        highlightLastMove = settings.highlightLastMove,
-                        showArrows = settings.showArrows,
-                        showThreatSquares = settings.showThreatSquares,
-                        colorBlindSafe = settings.colorBlindSafe,
-                        lastMove = matchState.lastMove,
-                        latestClassification = latestClassified,
-                        onClassificationBadgeTap = { cm -> selectedClassifiedPopup = cm },
-                        arrows = matchState.activeArrows,
-                        blindfoldMode = matchState.blindfoldMode,
-                        isArabic = isAr
-                    )
                 }
             }
 
-            // 3. Bottom Player Clock Strip
+            // 1. Top Player / Opponent Clock & Captured Pieces Strip
             item {
                 PlayerClockStrip(
-                    name = playerDisplayName(matchState, bottomColor, settings.playerName, isAr),
-                    remainingMs = if (bottomColor == PieceColor.WHITE) matchState.whiteRemainingMs else matchState.blackRemainingMs,
-                    isActiveTurn = matchState.currentBoard.sideToMove == bottomColor && !matchState.effectiveTermination.isGameOver,
+                    name = if (topColor == PieceColor.WHITE) whiteDisplayName else blackDisplayName,
+                    side = topColor,
+                    board = matchState.currentBoard,
+                    showCapturedPieces = settings.showCapturedPieces,
+                    remainingMs = if (topColor == PieceColor.WHITE) matchState.whiteRemainingMs else matchState.blackRemainingMs,
+                    isActiveTurn = matchState.currentBoard.sideToMove == topColor && !matchState.effectiveTermination.isGameOver,
                     isTimed = matchState.timeControl.isTimed,
-                    isThinking = false,
-                    lastMoveTimeMs = matchState.moveTimeSpentMs.lastOrNull()
+                    isThinking = matchState.isBotThinking && matchState.currentBoard.sideToMove == topColor
                 )
             }
 
-            // 4. Status / Endgame / Opening Drill Goal / Game Over Banner
+            // 2. Interactive Board + Smooth Eval Bar + Optional Clock-Safe Pass-and-Play Handoff Overlay
+            item {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (settings.showEvalBar) {
+                            VerticalEvalBar(
+                                evalWhitePerspective = matchState.liveEvalWhite,
+                                isFlipped = matchState.isBoardFlipped,
+                                modifier = Modifier
+                                    .height(336.dp)
+                                    .padding(end = 5.dp)
+                            )
+                        }
+
+                        InteractiveChessboard(
+                            board = matchState.currentBoard,
+                            previousBoard = matchState.previousBoard,
+                            onMoveSelected = { mv -> vm.onUserBoardMove(mv) },
+                            modifier = Modifier.weight(1f),
+                            isFlipped = matchState.isBoardFlipped,
+                            interactionEnabled = !matchState.effectiveTermination.isGameOver &&
+                                !matchState.isPaused &&
+                                !matchState.awaitingPassAndPlayHandoff,
+                            boardTheme = BoardThemePreset.fromId(settings.boardThemeId),
+                            customLightSquare = Color(settings.customLightSquareArgb),
+                            customDarkSquare = Color(settings.customDarkSquareArgb),
+                            customWhitePiece = Color(settings.customWhitePieceArgb),
+                            customBlackPiece = Color(settings.customBlackPieceArgb),
+                            pieceSetStyle = PieceSetStyle.fromId(settings.pieceSetId),
+                            pieceScale = settings.pieceScale,
+                            borderDp = settings.borderThicknessDp,
+                            coordinateStyle = settings.coordinateStyle,
+                            animationSpeedFactor = settings.animationSpeedFactor,
+                            lowEffectsMode = settings.lowEffectsMode,
+                            showLegalMoves = settings.showLegalMoves,
+                            highlightLastMove = settings.highlightLastMove,
+                            showArrows = settings.showArrows,
+                            showThreatSquares = settings.showThreatSquares,
+                            colorBlindSafe = settings.colorBlindSafe,
+                            lastMove = matchState.lastMove,
+                            latestClassification = latestClassified,
+                            onClassificationBadgeTap = { cm -> selectedClassifiedPopup = cm },
+                            arrows = matchState.activeArrows,
+                            blindfoldMode = matchState.blindfoldMode,
+                            isArabic = isAr
+                        )
+                    }
+
+                    // Pass-and-Play Clock-Safe Handoff Card (Part 6)
+                    if (matchState.awaitingPassAndPlayHandoff) {
+                        val nextSideName = if (matchState.currentBoard.sideToMove == PieceColor.WHITE) whiteDisplayName else blackDisplayName
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(20.dp),
+                            shape = RoundedCornerShape(22.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                            border = BorderStroke(1.6.dp, ShahmatPalette.RoyalGold),
+                            shadowElevation = 18.dp
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(22.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                ShahmatPillBadge(
+                                    text = if (isAr) "الساعة متوقفة مؤقتًا للتسليم" else "Clock Paused for Handoff",
+                                    accentColor = ShahmatPalette.EmeraldAccent
+                                )
+                                Text(
+                                    text = if (isAr) "الدور الآن على: $nextSideName" else "Turn: $nextSideName",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Button(
+                                    onClick = { vm.dismissPassAndPlayHandoff() },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (isAr) "جاهز — ابدأ دوري" else "Ready — Start My Turn", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Bottom Player Clock & Captured Pieces Strip
+            item {
+                PlayerClockStrip(
+                    name = if (bottomColor == PieceColor.WHITE) whiteDisplayName else blackDisplayName,
+                    side = bottomColor,
+                    board = matchState.currentBoard,
+                    showCapturedPieces = settings.showCapturedPieces,
+                    remainingMs = if (bottomColor == PieceColor.WHITE) matchState.whiteRemainingMs else matchState.blackRemainingMs,
+                    isActiveTurn = matchState.currentBoard.sideToMove == bottomColor && !matchState.effectiveTermination.isGameOver,
+                    isTimed = matchState.timeControl.isTimed,
+                    isThinking = false
+                )
+            }
+
+            // 4. Game Over Result Card OR Active Hint / Drill Banner
             item {
                 val term = matchState.effectiveTermination
                 if (term.isGameOver) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        border = BorderStroke(1.2.dp, ShahmatPalette.RoyalGold),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = terminationLabel(term, isAr),
-                                style = MaterialTheme.typography.titleLarge,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { vm.launchPostGameReview() }) {
-                                    Text(if (isAr) "مراجعة شاملة للمباراة" else "Game Review")
-                                }
-                                if (matchState.mode == GameModeType.SURVIVAL_AGAINST_BOTS &&
-                                    ((term.pgnResult() == "1-0" && matchState.playerColor == PieceColor.WHITE) ||
-                                        (term.pgnResult() == "0-1" && matchState.playerColor == PieceColor.BLACK))
-                                ) {
-                                    OutlinedButton(onClick = {
+                    ShahmatLuxuryCard(highlighted = true) {
+                        Text(
+                            text = terminationLabel(term, isAr),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "$whiteDisplayName vs $blackDisplayName • ${term.pgnResult()}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Button(
+                                onClick = { vm.launchPostGameReview() },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(if (isAr) "مراجعة المباراة" else "Game Review")
+                            }
+                            if (matchState.mode == GameModeType.SURVIVAL_AGAINST_BOTS &&
+                                ((term.pgnResult() == "1-0" && matchState.playerColor == PieceColor.WHITE) ||
+                                    (term.pgnResult() == "0-1" && matchState.playerColor == PieceColor.BLACK))
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
                                         vm.startNewMatch(
                                             mode = GameModeType.SURVIVAL_AGAINST_BOTS,
                                             playerColor = matchState.playerColor,
                                             botConfig = matchState.botConfig,
                                             survivalStage = matchState.survivalStage + 1
                                         )
-                                    }) {
-                                        Text(if (isAr) "البوت التالي (+250 Elo) →" else "Next Boss (+250 Elo)")
-                                    }
-                                } else {
-                                    OutlinedButton(onClick = {
-                                        vm.startNewMatch(
-                                            mode = matchState.mode,
-                                            playerColor = matchState.playerColor,
-                                            botConfig = matchState.botConfig,
-                                            timeControl = matchState.timeControl
-                                        )
-                                    }) {
-                                        Text(if (isAr) "مباراة جديدة" else "Rematch")
-                                    }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (isAr) "المرحلة التالية →" else "Next Boss →")
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { vm.rematchCurrentGame(swapColors = true) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (isAr) "إعادة المباراة" else "Rematch")
                                 }
                             }
                         }
@@ -291,13 +372,14 @@ fun GameAndCoachScreen(
 
                     if (banner != null) {
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, ShahmatPalette.RoyalGold.copy(alpha = 0.35f)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
                                 text = banner,
-                                modifier = Modifier.padding(10.dp),
+                                modifier = Modifier.padding(12.dp),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -306,34 +388,39 @@ fun GameAndCoachScreen(
                 }
             }
 
-            // 5. Move List with Live Move Classification Icons
-            if (matchState.sanHistory.isNotEmpty()) {
+            // 5. Horizontal SAN Move Tape with Tappable Classification Badges
+            if (matchState.sanHistory.isNotEmpty() && !matchState.isFullscreenBoard) {
                 item {
                     LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         itemsIndexed(matchState.sanHistory) { idx, san ->
                             val cm = if (settings.showLiveMoveClassification) matchState.classifications[idx] else null
                             val movePrefix = if (idx % 2 == 0) "${(idx / 2) + 1}." else ""
-                            Row(
-                                modifier = Modifier
-                                    .clickable { if (cm != null) selectedClassifiedPopup = cm }
-                                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (idx == matchState.sanHistory.lastIndex) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                else Color.Transparent,
+                                modifier = Modifier.clickable { if (cm != null) selectedClassifiedPopup = cm }
                             ) {
-                                Text("$movePrefix$san", style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
-                                if (cm != null) {
-                                    Spacer(Modifier.width(3.dp))
-                                    Text(
-                                        text = cm.category.symbol,
-                                        color = moveCategoryColor(cm.category, settings.colorBlindSafe),
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 11.sp
-                                    )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("$movePrefix$san", style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                                    if (cm != null) {
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = cm.category.symbol,
+                                            color = moveCategoryColor(cm.category, settings.colorBlindSafe),
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 11.sp
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -341,7 +428,7 @@ fun GameAndCoachScreen(
                 }
             }
 
-            // 6. Blindfold Controls (when in Blindfold mode)
+            // 6. Blindfold Quick Controls
             if (matchState.mode == GameModeType.BLINDFOLD_CHESS) {
                 item {
                     Row(
@@ -366,64 +453,57 @@ fun GameAndCoachScreen(
                 }
             }
 
-            // 7. Match Control Action Bar (Undo, Redo, Flip, Hint, Pause, Draw, Resign, Copy FEN/PGN, Share)
+            // 7. Clean Grouped Primary Control Bar (No Cluttered Icon Sprawl!)
             item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    IconButton(onClick = { vm.undoMove() }, enabled = matchState.moveHistory.isNotEmpty()) {
-                        Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
-                    }
-                    IconButton(onClick = { vm.redoMove() }, enabled = matchState.redoStack.isNotEmpty()) {
-                        Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo")
-                    }
-                    IconButton(onClick = { vm.flipBoard() }) {
-                        Icon(Icons.Default.SwapVert, contentDescription = "Flip")
-                    }
-                    IconButton(onClick = { vm.requestCoachHint() }) {
-                        Icon(Icons.Default.Lightbulb, contentDescription = "Hint", tint = ShahmatPalette.RoyalGold)
-                    }
-                    if (matchState.timeControl.isTimed) {
-                        IconButton(onClick = { vm.togglePause() }) {
-                            Icon(if (matchState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause, contentDescription = "Pause")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = { vm.undoMove() }, enabled = matchState.moveHistory.isNotEmpty()) {
+                            Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = if (isAr) "تراجع" else "Undo")
                         }
-                    }
-                    IconButton(onClick = { vm.offerDraw() }, enabled = !matchState.effectiveTermination.isGameOver) {
-                        Icon(Icons.Default.Handshake, contentDescription = "Offer Draw")
-                    }
-                    IconButton(onClick = { confirmResignDialog = true }, enabled = !matchState.effectiveTermination.isGameOver) {
-                        Icon(Icons.Default.Flag, contentDescription = "Resign", tint = ShahmatPalette.CrimsonAlert)
-                    }
-                    IconButton(onClick = {
-                        clipboard.setText(AnnotatedString(matchState.currentBoard.toFen()))
-                    }) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy FEN")
-                    }
-                    IconButton(onClick = {
-                        val pgn = vm.exportCurrentMatchPgn()
-                        clipboard.setText(AnnotatedString(pgn))
-                        vm.sharePgnFile(context, pgn)
-                    }) {
-                        Icon(Icons.Default.Share, contentDescription = "Share PGN")
-                    }
-                    if (!showDedicatedCoachPanel) {
-                        AssistChip(
-                            onClick = { vm.navigateTo(AppScreenRoute.AI_COACH) },
-                            leadingIcon = { Icon(Icons.Default.Psychology, contentDescription = null, Modifier.size(16.dp)) },
-                            label = { Text(if (isAr) "أدوات المدرب" else "Coach") }
-                        )
+                        IconButton(onClick = { vm.redoMove() }, enabled = matchState.redoStack.isNotEmpty()) {
+                            Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = if (isAr) "إعادة" else "Redo")
+                        }
+                        IconButton(onClick = { vm.flipBoard() }) {
+                            Icon(Icons.Default.SwapVert, contentDescription = if (isAr) "تدوير الرقعة" else "Flip Board")
+                        }
+                        IconButton(onClick = { vm.requestCoachHint() }) {
+                            Icon(Icons.Default.Lightbulb, contentDescription = if (isAr) "تلميح" else "Hint", tint = ShahmatPalette.RoyalGold)
+                        }
+                        if (matchState.timeControl.isTimed) {
+                            IconButton(onClick = { vm.togglePause() }) {
+                                Icon(
+                                    if (matchState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                    contentDescription = if (isAr) "إيقاف مؤقت" else "Pause"
+                                )
+                            }
+                        }
+                        IconButton(onClick = { showMatchOptionsSheet = true }) {
+                            Icon(Icons.Default.MoreHoriz, contentDescription = if (isAr) "خيارات المباراة" else "More Controls")
+                        }
                     }
                 }
             }
 
-            // 8. Interactive AI Coach Panel (Always active in AI_COACH mode/screen or when Coach feedback arrives!)
-            if (showDedicatedCoachPanel || matchState.mode == GameModeType.AI_COACH_MODE || matchState.latestCoachFeedback != null) {
+            // 8. Hybrid AI Coach Panel
+            if (!matchState.isFullscreenBoard &&
+                (showDedicatedCoachPanel || matchState.mode == GameModeType.AI_COACH_MODE || matchState.latestCoachFeedback != null)
+            ) {
                 item {
-                    EditorialCard(title = if (isAr) "المدرب الذكي الهجين (Stockfish + قاعدة المعرفة + نموذج محلي)" else "Hybrid AI Chess Coach") {
-                        // Explanation Depth Level Selector
+                    EditorialCard(
+                        title = if (isAr) "المدرب الذكي المحلي (Stockfish 17 + تحليل المفاهيم)"
+                        else "Local Hybrid AI Chess Coach"
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -455,32 +535,31 @@ fun GameAndCoachScreen(
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 text = if (isAr) fb.threatDescriptionAr else fb.threatDescriptionEn,
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.bodySmall,
                                 color = ShahmatPalette.CrimsonAlert
                             )
                             Text(
                                 text = if (isAr) fb.suggestedPlanAr else fb.suggestedPlanEn,
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.bodySmall,
                                 color = ShahmatPalette.EmeraldAccent
                             )
                         } else {
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                text = if (isAr) "العب نقلة على الرقعة ليقوم المدرب بتحليلها وشرح الفكرة والتهديدات فورًا."
-                                else "Make a move on the board to receive live tactical & strategic coaching.",
+                                text = if (isAr) "العب نقلة على الرقعة ليقوم المدرب بتحليلها وشرح الفكرة والتهديدات."
+                                else "Play a move on the board to receive live tactical and positional coaching.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
 
                         Spacer(Modifier.height(10.dp))
-                        // All Coach Interactive Tools
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            AssistChip(onClick = { vm.requestCoachHint() }, label = { Text(if (isAr) "تلميح (Hint)" else "Hint") })
-                            AssistChip(onClick = { vm.showCoachBestMoveArrow() }, label = { Text(if (isAr) "أفضل نقلة" else "Best Move") })
+                            AssistChip(onClick = { vm.requestCoachHint() }, label = { Text(if (isAr) "تلميح" else "Hint") })
+                            AssistChip(onClick = { vm.showCoachBestMoveArrow() }, label = { Text(if (isAr) "أفضل نقلة" else "Best Arrow") })
                             AssistChip(onClick = { vm.findOpponentThreatTool() }, label = { Text(if (isAr) "تهديد الخصم" else "Find Threat") })
                             AssistChip(
                                 onClick = { vm.toggleWhatIfSandbox() },
@@ -489,31 +568,25 @@ fun GameAndCoachScreen(
                                         if (matchState.whatIfSandboxActive) {
                                             if (isAr) "إنهاء ماذا لو؟" else "Exit What-If"
                                         } else {
-                                            if (isAr) "ماذا لو؟ (What If)" else "What If?"
+                                            if (isAr) "ماذا لو؟" else "What If?"
                                         }
                                     )
                                 }
                             )
-                            AssistChip(onClick = { vm.continueVariationStep() }, label = { Text(if (isAr) "متابعة الخط" else "Continue Line") })
-                            AssistChip(onClick = { vm.undoMove() }, label = { Text(if (isAr) "إعادة المحاولة (Retry)" else "Retry Move") })
-                            AssistChip(
-                                onClick = { vm.openAnalysisBoard(matchState.currentBoard.toFen()) },
-                                label = { Text(if (isAr) "تحليل عميق" else "Analyze Position") }
-                            )
+                            AssistChip(onClick = { vm.continueVariationStep() }, label = { Text(if (isAr) "متابعة الخط" else "Step Best") })
                         }
 
-                        // Free-Form "Ask Coach" Q&A Chat!
                         Spacer(Modifier.height(10.dp))
                         if (matchState.coachChatMessages.isNotEmpty()) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
-                                    .padding(8.dp),
+                                    .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 matchState.coachChatMessages.takeLast(4).forEach { (who, msg) ->
-                                    Text("$who: $msg", style = MaterialTheme.typography.bodyMedium)
+                                    Text("$who: $msg", style = MaterialTheme.typography.bodySmall)
                                 }
                             }
                             Spacer(Modifier.height(6.dp))
@@ -524,7 +597,7 @@ fun GameAndCoachScreen(
                                 value = coachQuestionInput,
                                 onValueChange = { coachQuestionInput = it },
                                 placeholder = {
-                                    Text(if (isAr) "اسأل المدرب: ما خطتي؟ ما التهديد؟" else "Ask Coach: What is my plan? Any threat?")
+                                    Text(if (isAr) "اسأل المدرب عن الخطة أو التهديد..." else "Ask Coach about plans or threats...")
                                 },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
@@ -542,7 +615,156 @@ fun GameAndCoachScreen(
         }
     }
 
-    // Classification Explanation Popup when tapping a move badge on board or move list!
+    // Grouped Match Controls & Options Modal Bottom Sheet (Part 8)
+    if (showMatchOptionsSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showMatchOptionsSheet = false },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = if (isAr) "إدارة المباراة والأدوات" else "Match Controls & Tools",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                // Group 1: Match Actions
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            showMatchOptionsSheet = false
+                            confirmDrawDialog = true
+                        },
+                        enabled = !matchState.effectiveTermination.isGameOver,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Handshake, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isAr) "عرض تعادل" else "Offer Draw")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showMatchOptionsSheet = false
+                            confirmResignDialog = true
+                        },
+                        enabled = !matchState.effectiveTermination.isGameOver,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Flag, contentDescription = null, tint = ShahmatPalette.CrimsonAlert, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isAr) "استسلام" else "Resign", color = ShahmatPalette.CrimsonAlert)
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            showMatchOptionsSheet = false
+                            vm.rematchCurrentGame(swapColors = false)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isAr) "إعادة البدء" else "Restart")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showMatchOptionsSheet = false
+                            vm.navigateTo(AppScreenRoute.AI_COACH)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Psychology, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isAr) "المدرب الذكي" else "AI Coach")
+                    }
+                }
+
+                // Group 2: Over-the-Board 2-Player Controls (when in 2P)
+                if (matchState.isTwoPlayerMatch) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(if (isAr) "تدوير الرقعة 180° تلقائيًا بعد كل نقلة" else "Auto-Rotate 180° After Move")
+                        Switch(checked = matchState.autoFlipTwoPlayer, onCheckedChange = { vm.setAutoFlipTwoPlayer(it) })
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(if (isAr) "شاشة تسليم الهاتف الآمنة للساعة" else "Clock-Safe Turn Handoff")
+                        Switch(checked = matchState.passAndPlayHandoff, onCheckedChange = { vm.setPassAndPlayHandoff(it) })
+                    }
+                }
+
+                // Group 3: Quick Audio, Haptics & Board Theme Shortcuts
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    FilterChip(
+                        selected = settings.soundEnabled,
+                        onClick = { vm.updateSettings { it.copy(soundEnabled = !it.soundEnabled) } },
+                        leadingIcon = {
+                            Icon(if (settings.soundEnabled) Icons.Default.VolumeUp else Icons.Default.VolumeOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        label = { Text(if (isAr) "الصوت" else "Sound") }
+                    )
+                    FilterChip(
+                        selected = settings.vibrationEnabled,
+                        onClick = { vm.updateSettings { it.copy(vibrationEnabled = !it.vibrationEnabled) } },
+                        label = { Text(if (isAr) "الاهتزاز" else "Haptics") }
+                    )
+                    AssistChip(
+                        onClick = {
+                            showMatchOptionsSheet = false
+                            vm.navigateTo(AppScreenRoute.THEMES)
+                        },
+                        leadingIcon = { Icon(Icons.Default.Palette, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text(if (isAr) "تخصيص الرقعة" else "Board Style") }
+                    )
+                }
+
+                // Group 4: Export & Analysis
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(matchState.currentBoard.toFen()))
+                            vm.setStatusBanner(if (isAr) "تم نسخ رمز FEN إلى الحافظة." else "Copied position FEN to clipboard.")
+                            showMatchOptionsSheet = false
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isAr) "نسخ FEN" else "Copy FEN")
+                    }
+                    Button(
+                        onClick = {
+                            val pgn = vm.exportCurrentMatchPgn()
+                            clipboard.setText(AnnotatedString(pgn))
+                            vm.sharePgnFile(context, pgn)
+                            showMatchOptionsSheet = false
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isAr) "تصدير PGN" else "Share PGN")
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+        }
+    }
+
+    // Classification Explanation Popup when tapping the on-board badge or move list!
     val popupCm = selectedClassifiedPopup
     if (popupCm != null) {
         AlertDialog(
@@ -550,7 +772,8 @@ fun GameAndCoachScreen(
             title = {
                 Text(
                     text = "${popupCm.moveSan}  ${popupCm.category.symbol}  ${if (isAr) popupCm.category.titleAr else popupCm.category.titleEn}",
-                    color = moveCategoryColor(popupCm.category, settings.colorBlindSafe)
+                    color = moveCategoryColor(popupCm.category, settings.colorBlindSafe),
+                    fontWeight = FontWeight.ExtraBold
                 )
             },
             text = {
@@ -558,20 +781,21 @@ fun GameAndCoachScreen(
                     Text(if (isAr) popupCm.reasonAr else popupCm.reasonEn)
                     Text(
                         text = "Eval: ${popupCm.evalBeforeWhite.formattedString()} → ${popupCm.evalAfterWhite.formattedString()}",
-                        style = MaterialTheme.typography.labelMedium
+                        style = MaterialTheme.typography.bodySmall
                     )
                     if (popupCm.bestMoveSan != null) {
                         Text(
                             text = if (isAr) "أفضل نقلة للمحرك: ${popupCm.bestMoveSan}" else "Engine Best: ${popupCm.bestMoveSan}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = ShahmatPalette.EmeraldAccent
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ShahmatPalette.EmeraldAccent,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
             },
             confirmButton = {
                 TextButton(onClick = { selectedClassifiedPopup = null }) {
-                    Text(if (isAr) "إغلاق" else "OK")
+                    Text(if (isAr) "تم" else "OK")
                 }
             }
         )
@@ -581,22 +805,47 @@ fun GameAndCoachScreen(
         AlertDialog(
             onDismissRequest = { confirmResignDialog = false },
             title = { Text(if (isAr) "تأكيد الاستسلام" else "Confirm Resignation") },
-            text = { Text(if (isAr) "هل ترغب في إنهاء المباراة بالاستسلام؟" else "Are you sure you want to resign this match?") },
+            text = { Text(if (isAr) "هل ترغب فعلًا في إنهاء هذه المباراة بالاستسلام؟" else "Are you sure you want to resign this game?") },
             confirmButton = {
                 Button(onClick = {
                     confirmResignDialog = false
                     vm.resignMatch()
-                }) { Text(if (isAr) "نعم، استسلام" else "Resign") }
+                }) { Text(if (isAr) "تأكيد الاستسلام" else "Resign") }
             },
             dismissButton = {
                 TextButton(onClick = { confirmResignDialog = false }) { Text(if (isAr) "إلغاء" else "Cancel") }
             }
         )
     }
+
+    if (confirmDrawDialog) {
+        AlertDialog(
+            onDismissRequest = { confirmDrawDialog = false },
+            title = { Text(if (isAr) "عرض التعادل" else "Offer Draw") },
+            text = {
+                Text(
+                    if (matchState.isTwoPlayerMatch) {
+                        if (isAr) "هل يتفق اللاعبان على إنهاء المباراة بالتعادل؟" else "Do both players agree to a draw?"
+                    } else {
+                        if (isAr) "إرسال عرض تعادل إلى البوت؟" else "Send a draw offer to the bot?"
+                    }
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmDrawDialog = false
+                    vm.offerDraw()
+                }) { Text(if (isAr) "تأكيد" else "Confirm") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDrawDialog = false }) { Text(if (isAr) "إلغاء" else "Cancel") }
+            }
+        )
+    }
 }
 
 /**
- * Custom Position Board Setup Editor (Place/erase pieces freely, set turn & castling, play or analyze!).
+ * Custom Position Board Setup Editor (Place/erase pieces, set turn & castling, play vs Bot/2P or analyze).
  */
 @Composable
 private fun CustomPositionEditorView(
@@ -610,7 +859,7 @@ private fun CustomPositionEditorView(
     Scaffold(
         topBar = {
             ScreenHeader(
-                title = if (isAr) "إنشاء وتعديل وضع شطرنج مخصص" else "Custom Position Editor",
+                title = if (isAr) "إنشاء وضع شطرنج مخصص" else "Custom Position Editor",
                 isArabic = isAr,
                 onBack = { vm.navigateBack() }
             )
@@ -620,16 +869,16 @@ private fun CustomPositionEditorView(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // 1. 8x8 Tappable Setup Grid
             item {
                 val theme = BoardThemePreset.fromId(settings.boardThemeId)
                 val pieceStyle = PieceSetStyle.fromId(settings.pieceSetId)
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = Color(theme.frameArgb),
+                    border = BorderStroke(1.dp, ShahmatPalette.RoyalGold.copy(alpha = 0.35f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(6.dp)) {
@@ -664,9 +913,8 @@ private fun CustomPositionEditorView(
                 }
             }
 
-            // 2. Piece Brush Palette + Eraser
             item {
-                EditorialCard(title = if (isAr) "اختر القطعة للوضع على الرقعة (أو الممحاة)" else "Select Piece Brush or Eraser") {
+                EditorialCard(title = if (isAr) "لوحة اختيار القطع والممحاة" else "Piece Brush & Eraser") {
                     for (color in listOf(PieceColor.WHITE, PieceColor.BLACK)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             for (pt in PieceType.entries) {
@@ -697,14 +945,13 @@ private fun CustomPositionEditorView(
                         FilterChip(
                             selected = editorState.selectedBrush == null,
                             onClick = { vm.updateBoardEditorConfig { it.copy(selectedBrush = null) } },
-                            label = { Text(if (isAr) "ممحاة المربع" else "Eraser") }
+                            label = { Text(if (isAr) "ممحاة" else "Eraser") }
                         )
                         OutlinedButton(onClick = {
                             vm.updateBoardEditorConfig { st ->
                                 st.copy(
                                     squares = List(64) { idx ->
-                                        val sq = Square(idx)
-                                        when (sq) {
+                                        when (Square(idx)) {
                                             Square.fromAlgebraic("e1") -> Piece(PieceColor.WHITE, PieceType.KING)
                                             Square.fromAlgebraic("e8") -> Piece(PieceColor.BLACK, PieceType.KING)
                                             else -> null
@@ -712,17 +959,16 @@ private fun CustomPositionEditorView(
                                     }
                                 )
                             }
-                        }) { Text(if (isAr) "إفراغ (ملكان فقط)" else "Clear (Kings Only)") }
+                        }) { Text(if (isAr) "ملكان فقط" else "Kings Only") }
                         OutlinedButton(onClick = {
                             vm.updateBoardEditorConfig { BoardEditorState() }
-                        }) { Text(if (isAr) "الوضع الابتدائي" else "Reset") }
+                        }) { Text(if (isAr) "ابتدائي" else "Reset") }
                     }
                 }
             }
 
-            // 3. Side to move + FEN Import + Play/Analyze Buttons
             item {
-                EditorialCard(title = if (isAr) "إعدادات الدور واستيراد FEN" else "Turn & FEN") {
+                EditorialCard(title = if (isAr) "صاحب الدور وبدء اللعب أو التحليل" else "Turn, FEN & Launch") {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = editorState.sideToMove == PieceColor.WHITE,
@@ -769,13 +1015,25 @@ private fun CustomPositionEditorView(
                             onClick = {
                                 val fen = vm.buildValidFenFromEditor() ?: return@Button
                                 vm.startNewMatch(
-                                    mode = GameModeType.PLAY_VS_COMPUTER,
+                                    mode = GameModeType.CLASSIC_CHESS,
                                     playerColor = editorState.sideToMove,
                                     customFen = fen
                                 )
                             },
                             modifier = Modifier.weight(1f)
-                        ) { Text(if (isAr) "العب ضد البوت" else "Play vs Bot") }
+                        ) { Text(if (isAr) "ضد البوت" else "Vs Bot") }
+
+                        OutlinedButton(
+                            onClick = {
+                                val fen = vm.buildValidFenFromEditor() ?: return@OutlinedButton
+                                vm.startNewMatch(
+                                    mode = GameModeType.LOCAL_2_PLAYERS,
+                                    customFen = fen,
+                                    autoFlip2P = true
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(if (isAr) "لاعبان" else "2 Players") }
 
                         OutlinedButton(
                             onClick = {
@@ -783,7 +1041,7 @@ private fun CustomPositionEditorView(
                                 vm.openAnalysisBoard(fen = fen)
                             },
                             modifier = Modifier.weight(1f)
-                        ) { Text(if (isAr) "تحليل الوضع" else "Analyze") }
+                        ) { Text(if (isAr) "تحليل" else "Analyze") }
                     }
                 }
             }
@@ -794,19 +1052,25 @@ private fun CustomPositionEditorView(
 @Composable
 private fun PlayerClockStrip(
     name: String,
+    side: PieceColor,
+    board: ChessBoard,
+    showCapturedPieces: Boolean,
     remainingMs: Long,
     isActiveTurn: Boolean,
     isTimed: Boolean,
-    isThinking: Boolean,
-    lastMoveTimeMs: Long?
+    isThinking: Boolean
 ) {
+    val (capturedSymbols, materialDiff) = remember(board, side) {
+        computeCapturedSummaryForSide(board, side)
+    }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(14.dp),
         color = if (isActiveTurn) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
         border = BorderStroke(
-            width = if (isActiveTurn) 1.2.dp else 0.6.dp,
-            color = if (isActiveTurn) ShahmatPalette.RoyalGold else MaterialTheme.colorScheme.outline
+            width = if (isActiveTurn) 1.4.dp else 0.7.dp,
+            color = if (isActiveTurn) ShahmatPalette.RoyalGold else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
         )
     ) {
         Row(
@@ -814,60 +1078,104 @@ private fun PlayerClockStrip(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(name, style = MaterialTheme.typography.titleMedium)
-                if (isThinking) {
-                    Spacer(Modifier.width(8.dp))
-                    Text("•••", color = ShahmatPalette.RoyalGold, fontWeight = FontWeight.Bold)
-                }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (lastMoveTimeMs != null && !isActiveTurn) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = String.format("%.1fs", lastMoveTimeMs / 1000.0),
-                        style = MaterialTheme.typography.labelMedium,
+                        text = if (side == PieceColor.WHITE) "♔ $name" else "♚ $name",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (isThinking) {
+                        Spacer(Modifier.width(8.dp))
+                        Text("•••", color = ShahmatPalette.RoyalGold, fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+                if (showCapturedPieces && (capturedSymbols.isNotEmpty() || materialDiff > 0)) {
+                    Text(
+                        text = buildString {
+                            if (capturedSymbols.isNotEmpty()) append(capturedSymbols)
+                            if (materialDiff > 0) append("  +$materialDiff")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (isActiveTurn) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                else MaterialTheme.colorScheme.background.copy(alpha = 0.5f)
+            ) {
                 if (isTimed) {
                     val totalSec = (remainingMs / 1000L).coerceAtLeast(0L)
-                    val mins = totalSec / 60L
+                    val hrs = totalSec / 3600L
+                    val mins = (totalSec % 3600L) / 60L
                     val secs = totalSec % 60L
-                    val lowTime = remainingMs <= 15_000L
+                    val lowTime = remainingMs in 1L..15_000L
                     Text(
-                        text = String.format("%02d:%02d", mins, secs),
+                        text = if (hrs > 0L) String.format("%d:%02d:%02d", hrs, mins, secs) else String.format("%02d:%02d", mins, secs),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.ExtraBold,
                         fontSize = 16.sp,
                         color = if (lowTime) ShahmatPalette.CrimsonAlert else MaterialTheme.colorScheme.onSurface
                     )
                 } else {
-                    Text("∞", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        text = "∞",
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
     }
 }
 
-private fun playerDisplayName(
-    st: ActiveMatchState,
-    side: PieceColor,
-    userName: String,
-    isAr: Boolean
-): String {
-    if (st.mode == GameModeType.LOCAL_2_PLAYERS) {
-        return if (side == PieceColor.WHITE) {
-            if (isAr) "اللاعب الأول (الأبيض)" else "Player 1 (White)"
-        } else {
-            if (isAr) "اللاعب الثاني (الأسود)" else "Player 2 (Black)"
+private fun computeCapturedSummaryForSide(board: ChessBoard, side: PieceColor): Pair<String, Int> {
+    val opp = side.opposite
+    val initialCounts = mapOf(
+        PieceType.QUEEN to 1,
+        PieceType.ROOK to 2,
+        PieceType.BISHOP to 2,
+        PieceType.KNIGHT to 2,
+        PieceType.PAWN to 8
+    )
+    val currentOppCounts = HashMap<PieceType, Int>()
+    var myMat = 0
+    var oppMat = 0
+    for (idx in 0..63) {
+        val p = board.pieceAt(Square(idx)) ?: continue
+        if (p.type == PieceType.KING) continue
+        val pts = when (p.type) {
+            PieceType.QUEEN -> 9
+            PieceType.ROOK -> 5
+            PieceType.BISHOP, PieceType.KNIGHT -> 3
+            PieceType.PAWN -> 1
+            PieceType.KING -> 0
+        }
+        if (p.color == side) myMat += pts else {
+            oppMat += pts
+            currentOppCounts[p.type] = (currentOppCounts[p.type] ?: 0) + 1
         }
     }
-    return if (side == st.playerColor) {
-        userName
-    } else {
-        val botTitle = if (isAr) st.botConfig.botNameAr else st.botConfig.botNameEn
-        "$botTitle (${st.botConfig.targetElo})"
+    val sb = StringBuilder()
+    for ((pt, startCount) in initialCounts) {
+        val missing = (startCount - (currentOppCounts[pt] ?: 0)).coerceAtLeast(0)
+        val glyph = when (pt) {
+            PieceType.QUEEN -> "♛"
+            PieceType.ROOK -> "♜"
+            PieceType.BISHOP -> "♝"
+            PieceType.KNIGHT -> "♞"
+            PieceType.PAWN -> "♟"
+            PieceType.KING -> ""
+        }
+        repeat(missing) { sb.append(glyph) }
     }
+    return sb.toString() to (myMat - oppMat).coerceAtLeast(0)
 }
 
 private fun terminationLabel(term: GameTermination, isAr: Boolean): String = when (term) {
@@ -876,7 +1184,7 @@ private fun terminationLabel(term: GameTermination, isAr: Boolean): String = whe
     GameTermination.STALEMATE -> if (isAr) "تعادل بالـ Stalemate (1/2-1/2)" else "Draw by Stalemate (1/2-1/2)"
     GameTermination.DRAW_THREEFOLD_REPETITION -> if (isAr) "تعادل بالتكرار الثلاثي للموقف" else "Draw by Threefold Repetition"
     GameTermination.DRAW_FIFTY_MOVE_RULE -> if (isAr) "تعادل بقاعدة الـ 50 نقلة" else "Draw by 50-Move Rule"
-    GameTermination.DRAW_INSUFFICIENT_MATERIAL -> if (isAr) "تعادل لنقص القطع الكافية للمات" else "Draw by Insufficient Material"
+    GameTermination.DRAW_INSUFFICIENT_MATERIAL -> if (isAr) "تعادل لعدم كفاية القطع للمات" else "Draw by Insufficient Material"
     GameTermination.DRAW_AGREEMENT -> if (isAr) "تعادل بالاتفاق (1/2-1/2)" else "Draw by Agreement (1/2-1/2)"
     GameTermination.TIMEOUT_WHITE_WINS -> if (isAr) "انتهى وقت الأسود — فاز الأبيض!" else "Time Out — White Wins!"
     GameTermination.TIMEOUT_BLACK_WINS -> if (isAr) "انتهى وقت الأبيض — فاز الأسود!" else "Time Out — Black Wins!"

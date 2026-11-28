@@ -29,7 +29,7 @@ data class HardwareBudget(
 
 /**
  * Monitors device RAM, CPU cores, and Android thermal headroom so Stockfish and
- * the local GGUF language model never contend for CPU/RAM simultaneously on mid-range phones.
+ * any optional local GGUF language model never contend for CPU/RAM simultaneously.
  */
 class ResourceArbiter(private val context: Context) {
 
@@ -125,22 +125,18 @@ object HallucinationGuard {
         val trimmed = generatedText.trim()
         if (trimmed.length < 16) return false
 
-        // 1. Check every SAN-like move token mentioned in the LLM output:
-        // it MUST either be a legal move on boardBefore, legal on boardAfter, or in verifiedAllowedSans!
         val legalBeforeSans = boardBefore.generateLegalMoves().map { SanPgnCodec.moveToSan(boardBefore, it).trimEnd('+', '#') }.toSet()
         val legalAfterSans = boardAfter.generateLegalMoves().map { SanPgnCodec.moveToSan(boardAfter, it).trimEnd('+', '#') }.toSet()
         val normalizedAllowed = verifiedAllowedSans.map { it.trimEnd('+', '#') }.toSet() + legalBeforeSans + legalAfterSans
 
         for (match in sanCandidateRegex.findAll(trimmed)) {
             val token = match.value.trimEnd('+', '#')
-            // Ignore bare squares like "e4" / "d5" mentioned as positional square references if they are 2 chars
             if (token.length == 2 && token[0] in 'a'..'h' && token[1] in '1'..'8') continue
             if (token !in normalizedAllowed) {
-                return false // Reject hallucinated move!
+                return false
             }
         }
 
-        // 2. Prevent inverted evaluation claims (e.g., claiming White is winning when Black is >= +2.0 ahead)
         val lower = trimmed.lowercase()
         if (whiteEvalPawns <= -2.0 && (lower.contains("white is winning") || trimmed.contains("الأبيض يكسب"))) {
             return false
@@ -152,7 +148,11 @@ object HallucinationGuard {
     }
 }
 
-enum class NeuralCoachFocus {
+/**
+ * Pedagogical focus priorities ranked by the Domain-Calibrated Heuristic Concept Scorer.
+ * (Named honestly: rule-calibrated heuristic scorer, not an untrained neural claim.)
+ */
+enum class HeuristicCoachFocus {
     TACTICAL_ALERT,
     SACRIFICE_PRAISE,
     KING_SAFETY_URGENCY,
@@ -165,25 +165,43 @@ enum class NeuralCoachFocus {
     SOLID_CONSOLIDATION
 }
 
+typealias NeuralCoachFocus = HeuristicCoachFocus
+
 class LocalAiRuntime(private val arbiter: ResourceArbiter) {
     private val bridge = NativeLocalAiBridge()
     private val inferenceMutex = Mutex()
     var activeGgufPath: String? = null
         private set
 
-    fun scorePedagogicalFocus(featureVector24: FloatArray): Pair<NeuralCoachFocus, FloatArray> {
+    fun scorePedagogicalFocus(featureVector24: FloatArray): Pair<HeuristicCoachFocus, FloatArray> {
         val probs = if (NativeLocalAiBridge.isLoaded) {
             bridge.nativeScoreChessConcepts(featureVector24)
         } else {
-            // Pure Kotlin mirror of the Q8 MLP when running in JVM unit tests
-            FloatArray(10) { idx -> if (idx == 0) 0.4f else 0.066f }
+            // Pure-JVM mirror of domain-calibrated heuristic scoring when running JVM unit tests
+            scoreHeuristicPureKotlin(featureVector24)
         }
-        val focusValues = NeuralCoachFocus.entries
+        val focusValues = HeuristicCoachFocus.entries
         var bestIdx = 0
         for (i in probs.indices) {
             if (i < focusValues.size && probs[i] > probs[bestIdx]) bestIdx = i
         }
         return focusValues[bestIdx] to probs
+    }
+
+    private fun scoreHeuristicPureKotlin(f: FloatArray): FloatArray {
+        val raw = FloatArray(10)
+        raw[0] = 0.25f + (f.getOrElse(10) { 0f } + f.getOrElse(11) { 0f } + f.getOrElse(12) { 0f }) * 0.45f
+        raw[1] = 0.10f + f.getOrElse(7) { 0f } * 0.85f
+        raw[2] = 0.15f + (f.getOrElse(13) { 0f } + f.getOrElse(14) { 0f }) * 0.60f
+        raw[3] = 0.18f + (f.getOrElse(15) { 0f } + f.getOrElse(16) { 0f }) * 0.35f
+        raw[4] = 0.16f + (f.getOrElse(19) { 0f } + f.getOrElse(20) { 0f }) * 0.45f
+        raw[5] = 0.12f + f.getOrElse(17) { 0f } * 0.65f
+        raw[6] = 0.12f + f.getOrElse(18) { 0f } * 0.65f
+        raw[7] = 0.10f + (f.getOrElse(21) { 0f } + f.getOrElse(22) { 0f }) * 0.65f
+        raw[8] = 0.10f + f.getOrElse(3) { 0f } * 0.75f
+        raw[9] = 0.22f + f.getOrElse(4) { 0f }.coerceAtLeast(0f) * 0.25f
+        val sum = raw.sum().coerceAtLeast(0.001f)
+        return FloatArray(10) { raw[it] / sum }
     }
 
     suspend fun loadLocalGgufModel(path: String): Boolean = withContext(Dispatchers.IO) {
@@ -206,11 +224,6 @@ class LocalAiRuntime(private val arbiter: ResourceArbiter) {
     fun isLocalGgufReady(): Boolean =
         NativeLocalAiBridge.isLoaded && bridge.nativeIsGgufLoaded()
 
-    /**
-     * Generates a strictly grounded natural-language coaching explanation via local GGUF model
-     * if loaded & permitted by thermal/RAM budget; returns null cleanly whenever unavailable
-     * or if HallucinationGuard rejects an ungrounded token so the deterministic Knowledge Coach takes over!
-     */
     suspend fun generateGroundedExplanationOrNull(
         structuredPrompt: String,
         boardBefore: ChessBoard,

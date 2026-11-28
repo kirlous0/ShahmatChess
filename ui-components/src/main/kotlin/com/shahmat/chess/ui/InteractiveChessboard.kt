@@ -1,17 +1,28 @@
 package com.shahmat.chess.ui
 
+import android.graphics.Paint
+import android.graphics.Typeface
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,11 +34,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -41,7 +50,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -49,19 +59,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.drawText
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import com.shahmat.chess.classification.ClassifiedMove
 import com.shahmat.chess.classification.MoveCategory
 import com.shahmat.chess.core.ChessBoard
@@ -74,513 +82,793 @@ import com.shahmat.chess.engine.EvalScore
 import com.shahmat.chess.themes.BoardThemePreset
 import com.shahmat.chess.themes.PieceSetStyle
 import com.shahmat.chess.ui.ChessPieceRenderer.drawChessPiece
+import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
-
-enum class BlindfoldVisibility {
-    VISIBLE,
-    PAWNS_ONLY,
-    SILHOUETTES_ONLY,
-    FULL_BLINDFOLD
-}
 
 data class BoardArrow(
     val from: Square,
     val to: Square,
-    val color: Color = Color(0xCC42A5F5)
+    val color: Color = Color(0xCC4CAF50)
 )
 
+enum class BlindfoldVisibility {
+    VISIBLE,
+    OWN_PIECES_ONLY,
+    SILHOUETTES_ONLY,
+    FULL_BLINDFOLD
+}
+
 /**
- * Full Interactive Native Compose Chessboard:
- * - Drag & Drop + Tap-to-Move
- * - Smooth piece slide animation + simultaneous Castling Rook animation
- * - Promotion selector modal (Q, R, B, N)
- * - Check radial warning pulse
- * - Floating Tappable Move Classification Badge (!!, !, Best, ??, etc.)
- * - Legal move indicators, threat squares, custom/engine arrows, Blindfold Chess modes, Color-Blind Safe palette, TalkBack!
+ * Pure geometry helper (testable on JVM) for Move Classification Badge placement:
+ * Computes the exact unclipped badge center anchored at the top-right shoulder of the
+ * moved piece's destination square, dynamically scaled to square size across all orientations.
+ */
+object BoardBadgeAnchorCalculator {
+
+    fun resolveBadgeTargetSquare(boardAfter: ChessBoard, move: Move): Square {
+        if (!move.isCastling) return move.to
+        val rank = move.from.rank
+        val kingside = move.to.file > move.from.file
+        return Square.of(if (kingside) 6 else 2, rank)
+    }
+
+    fun computeAnchoredBadgeCenter(
+        squareCenterX: Float,
+        squareCenterY: Float,
+        cellPx: Float,
+        boardSizePx: Float,
+        badgeDiameterPx: Float
+    ): Pair<Float, Float> {
+        val radius = badgeDiameterPx * 0.5f
+        val rawX = squareCenterX + cellPx * 0.31f
+        val rawY = squareCenterY - cellPx * 0.31f
+        val margin = (radius + 2.5f).coerceAtMost(boardSizePx * 0.25f)
+        val clampedX = rawX.coerceIn(margin, (boardSizePx - margin).coerceAtLeast(margin))
+        val clampedY = rawY.coerceIn(margin, (boardSizePx - margin).coerceAtLeast(margin))
+        return clampedX to clampedY
+    }
+}
+
+/**
+ * High-Precision Interactive 2D/3D Canvas Chessboard:
+ * - Tap-to-move & long-press drag-and-drop with finger-offset magnification
+ * - Smooth 180° upright board rotation (`flipDegrees` 0° <-> 180°): squares rotate smoothly,
+ *   pieces glide along circular arcs while staying 100% upright, and touch input locks until settled
+ * - Realistic animations for normal moves, captures (including en passant fade+shrink),
+ *   simultaneous dual-piece castling (standard & Chess960), subtle check pulse, and promotion sheet
+ * - Precision-anchored, scaled, unclipped, tappable Move Classification Badge directly above-right
+ *   of the moved piece across all 11 categories
  */
 @Composable
 fun InteractiveChessboard(
     board: ChessBoard,
     onMoveSelected: (Move) -> Unit,
     modifier: Modifier = Modifier,
+    previousBoard: ChessBoard? = null,
     isFlipped: Boolean = false,
     interactionEnabled: Boolean = true,
-    boardTheme: BoardThemePreset = BoardThemePreset.ROYAL,
-    customLightSquare: Color? = null,
-    customDarkSquare: Color? = null,
-    customWhitePiece: Color? = null,
-    customBlackPiece: Color? = null,
-    pieceSetStyle: PieceSetStyle = PieceSetStyle.CLASSIC_STAUNTON,
-    pieceScale: Float = 0.88f,
-    borderDp: Float = 6f,
-    animationSpeedFactor: Float = 1.0f,
-    showLegalMoves: Boolean = true,
-    highlightLastMove: Boolean = true,
-    showArrows: Boolean = true,
-    showThreatSquares: Boolean = true,
-    colorBlindSafe: Boolean = false,
+    lockedPlayerColor: PieceColor? = null,
     lastMove: Move? = null,
     latestClassification: ClassifiedMove? = null,
     onClassificationBadgeTap: ((ClassifiedMove) -> Unit)? = null,
     arrows: List<BoardArrow> = emptyList(),
+    userHighlightedSquares: Set<Square> = emptySet(),
+    onSquareSecondaryToggle: ((Square) -> Unit)? = null,
+    showLegalMoves: Boolean = true,
+    highlightLastMove: Boolean = true,
+    showArrows: Boolean = true,
+    showThreatSquares: Boolean = false,
+    coordinateStyle: String = "INSIDE",
+    boardTheme: BoardThemePreset = BoardThemePreset.ROYAL,
+    customLightSquare: Color? = null,
+    customDarkSquare: Color? = null,
+    customWhitePiece: Color = Color(0xFFFDFBF7),
+    customBlackPiece: Color = Color(0xFF1E2229),
+    pieceSetStyle: PieceSetStyle = PieceSetStyle.CLASSIC_STAUNTON,
+    pieceScale: Float = 0.88f,
+    borderDp: Float = 6f,
+    animationSpeedFactor: Float = 1.0f,
+    lowEffectsMode: Boolean = false,
+    colorBlindSafe: Boolean = false,
     blindfoldMode: BlindfoldVisibility = BlindfoldVisibility.VISIBLE,
-    isArabic: Boolean = true
+    isArabic: Boolean = false
 ) {
     val legalMoves = remember(board) { board.generateLegalMoves() }
     var selectedSquare by remember(board) { mutableStateOf<Square?>(null) }
-    var draggingSquare by remember(board) { mutableStateOf<Square?>(null) }
-    var dragFingerPx by remember { mutableStateOf(Offset.Zero) }
-    var pendingPromotionMoves by remember { mutableStateOf<List<Move>?>(null) }
+    var draggingFrom by remember(board) { mutableStateOf<Square?>(null) }
+    var dragCurrentOffset by remember(board) { mutableStateOf(Offset.Zero) }
+    var pendingPromotionMoves by remember(board) { mutableStateOf<List<Move>?>(null) }
 
-    // Smooth sliding animation for lastMove
-    val animProgress = remember(lastMove) { Animatable(if (animationSpeedFactor <= 0.05f || lastMove == null) 1f else 0f) }
-    LaunchedEffect(lastMove, animationSpeedFactor) {
-        if (lastMove != null && animationSpeedFactor > 0.05f) {
-            val durMs = (190f / animationSpeedFactor).roundToInt().coerceIn(60, 480)
-            animProgress.snapTo(0f)
-            animProgress.animateTo(1f, tween(durationMillis = durMs, easing = FastOutSlowInEasing))
+    val animationsEnabled = !lowEffectsMode && animationSpeedFactor > 0.05f
+
+    // 1. Smooth Upright 180° Board Rotation (0f = White bottom, 180f = Black bottom)
+    val targetFlipDegrees = if (isFlipped) 180f else 0f
+    val flipDegrees by animateFloatAsState(
+        targetValue = targetFlipDegrees,
+        animationSpec = if (animationsEnabled) {
+            tween(
+                durationMillis = (360f / animationSpeedFactor.coerceIn(0.5f, 2.0f)).toInt(),
+                easing = FastOutSlowInEasing
+            )
         } else {
-            animProgress.snapTo(1f)
+            tween(durationMillis = 0)
+        },
+        label = "boardFlipDegrees"
+    )
+    val isBoardMidFlip = abs(flipDegrees - targetFlipDegrees) > 1.5f
+    val effectiveInteractive = interactionEnabled && !isBoardMidFlip && pendingPromotionMoves == null
+
+    // 2. Smooth Move / Capture / En Passant / Castling Slide Progress
+    val moveAnimProgress = remember { Animatable(1f) }
+    LaunchedEffect(lastMove, board) {
+        if (lastMove != null && animationsEnabled) {
+            moveAnimProgress.snapTo(0f)
+            val durationMs = (195f / animationSpeedFactor.coerceIn(0.4f, 2.0f)).toInt()
+            moveAnimProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
+            )
+        } else {
+            moveAnimProgress.snapTo(1f)
         }
     }
 
-    // Pulse animation for King in check & Brilliant/Blunder badge
-    val infiniteTransition = rememberInfiniteTransition(label = "board_pulse")
-    val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.42f,
-        targetValue = 0.82f,
-        animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
-        label = "check_pulse"
-    )
-
-    val badgePop = remember(latestClassification?.plyIndex, latestClassification?.category) { Animatable(0.5f) }
+    // 3. Move Classification Badge Pop-In Spring
+    val badgePopScale = remember { Animatable(1f) }
     LaunchedEffect(latestClassification?.plyIndex, latestClassification?.category) {
-        if (latestClassification != null) {
-            badgePop.snapTo(0.45f)
-            badgePop.animateTo(1.0f, tween(240, easing = FastOutSlowInEasing))
+        if (latestClassification != null && animationsEnabled) {
+            badgePopScale.snapTo(0.32f)
+            badgePopScale.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium
+                )
+            )
+        } else {
+            badgePopScale.snapTo(1f)
         }
+    }
+
+    // 4. Subtle Check Pulse Halo
+    val inCheckNow = remember(board) { board.isInCheck(board.sideToMove) }
+    val checkPulseAlpha = if (inCheckNow && animationsEnabled) {
+        val inf = rememberInfiniteTransition(label = "checkPulse")
+        val a by inf.animateFloat(
+            initialValue = 0.55f,
+            targetValue = 0.88f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(780, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "checkAlpha"
+        )
+        a
+    } else 0.72f
+
+    val castlingAnimSpec = remember(lastMove, previousBoard) {
+        if (lastMove != null && lastMove.isCastling) {
+            val rank = lastMove.from.rank
+            val kingside = lastMove.to.file > lastMove.from.file
+            val kingDest = Square.of(if (kingside) 6 else 2, rank)
+            val rookDest = Square.of(if (kingside) 5 else 3, rank)
+            val rookFrom = if (previousBoard != null && previousBoard.pieceAt(lastMove.to)?.type == PieceType.ROOK) {
+                lastMove.to
+            } else {
+                Square.of(if (kingside) 7 else 0, rank)
+            }
+            CastlingVisualSpec(
+                kingFrom = lastMove.from,
+                kingTo = kingDest,
+                rookFrom = rookFrom,
+                rookTo = rookDest
+            )
+        } else null
+    }
+
+    val capturedVisualSpec = remember(lastMove, previousBoard) {
+        if (lastMove != null && previousBoard != null && !lastMove.isCastling) {
+            if (lastMove.isEnPassant) {
+                val epCapSq = Square.of(lastMove.to.file, lastMove.from.rank)
+                previousBoard.pieceAt(epCapSq)?.let { CapturedVisualSpec(it, epCapSq) }
+            } else {
+                previousBoard.pieceAt(lastMove.to)
+                    ?.takeIf { it.color != previousBoard.sideToMove }
+                    ?.let { CapturedVisualSpec(it, lastMove.to) }
+            }
+        } else null
     }
 
     val lightSqColor = if (boardTheme == BoardThemePreset.CUSTOM_COLORS && customLightSquare != null) {
         customLightSquare
-    } else {
-        Color(boardTheme.lightSquareArgb)
-    }
+    } else Color(boardTheme.lightSquareArgb)
+
     val darkSqColor = if (boardTheme == BoardThemePreset.CUSTOM_COLORS && customDarkSquare != null) {
         customDarkSquare
-    } else {
-        Color(boardTheme.darkSquareArgb)
-    }
+    } else Color(boardTheme.darkSquareArgb)
+
     val frameColor = Color(boardTheme.frameArgb)
-    val lastMoveColor = if (colorBlindSafe) Color(0x7756B4E9) else Color(boardTheme.lastMoveHighlightArgb)
-    val threatColor = if (colorBlindSafe) Color(0x55D55E00) else Color(0x55E53935)
-    val legalTargetColor = if (colorBlindSafe) Color(0xAA0072B2) else Color(0x99263238)
+    val lastMoveHighlightColor = Color(boardTheme.lastMoveHighlightArgb)
 
-    val textMeasurer = rememberTextMeasurer()
-    val boardAccessibilityDesc = if (isArabic) {
-        "رقعة شطرنج تفاعلية، الدور على ${if (board.sideToMove == PieceColor.WHITE) "الأبيض" else "الأسود"}"
-    } else {
-        "Interactive chessboard, ${board.sideToMove.name.lowercase()} to move"
+    val selectedDestinations = remember(selectedSquare, draggingFrom, legalMoves) {
+        val activeFrom = draggingFrom ?: selectedSquare
+        if (activeFrom == null) emptyList()
+        else legalMoves.filter { it.from == activeFrom }
     }
 
-    fun screenOffsetToSquare(offset: Offset, boardPx: Float): Square? {
-        if (boardPx <= 0f) return null
-        val cell = boardPx / 8f
-        val col = (offset.x / cell).toInt()
-        val row = (offset.y / cell).toInt()
-        if (col !in 0..7 || row !in 0..7) return null
-        val file = if (isFlipped) 7 - col else col
-        val rank = if (isFlipped) row else 7 - row
-        return Square.of(file, rank)
+    val checkedKingSquare = remember(board, inCheckNow) {
+        if (inCheckNow) board.findKing(board.sideToMove) else null
     }
 
-    fun squareTopLeft(sq: Square, cell: Float): Offset {
-        val col = if (isFlipped) 7 - sq.file else sq.file
-        val row = if (isFlipped) sq.rank else 7 - sq.rank
-        return Offset(col * cell, row * cell)
-    }
-
-    fun tryCommitFromTo(from: Square, to: Square) {
-        val matching = legalMoves.filter { mv ->
-            if (mv.isCastling) mv.from == from && (mv.to == to || mv.castlingRookFrom == to)
-            else mv.from == from && mv.to == to
-        }
-        if (matching.isEmpty()) return
-        if (matching.size > 1 && matching.any { it.promotion != null }) {
-            pendingPromotionMoves = matching
-        } else {
-            selectedSquare = null
-            onMoveSelected(matching.first())
-        }
-    }
-
-    Surface(
-        modifier = modifier
-            .aspectRatio(1f)
-            .semantics { contentDescription = boardAccessibilityDesc },
-        shape = RoundedCornerShape((borderDp + 4f).dp),
-        color = frameColor,
-        tonalElevation = 6.dp,
-        shadowElevation = 10.dp
-    ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(borderDp.dp.coerceIn(0.dp, 18.dp))
-                .clip(RoundedCornerShape(4.dp))
-        ) {
-            val density = LocalDensity.current
-            val boardPx = with(density) { maxWidth.toPx() }
-            val cellPx = boardPx / 8f
-
-            val activeOrigin = draggingSquare ?: selectedSquare
-            val destinationsForSelected = remember(activeOrigin, legalMoves) {
-                if (activeOrigin == null) emptyList()
-                else legalMoves.filter { it.from == activeOrigin }
-            }
-
-            // Squares of friendly pieces currently hanging/attacked when showThreatSquares is enabled
-            val threatenedFriendlySquares = remember(board, showThreatSquares) {
-                if (!showThreatSquares) emptySet()
-                else buildSet {
-                    for (i in 0..63) {
-                        val sq = Square(i)
-                        val p = board.pieceAt(sq) ?: continue
-                        if (p.color == board.sideToMove && p.type != PieceType.KING && p.type.materialCp >= 320) {
-                            if (board.isSquareAttacked(sq, p.color.opposite) && !board.isSquareAttacked(sq, p.color)) {
-                                add(sq)
-                            }
+    val threatSquares = remember(board, showThreatSquares) {
+        if (!showThreatSquares) emptySet()
+        else {
+            val side = board.sideToMove
+            buildSet {
+                for (i in 0..63) {
+                    val sq = Square(i)
+                    val p = board.pieceAt(sq)
+                    if (p != null && p.color == side && p.type != PieceType.KING) {
+                        if (board.isSquareAttacked(sq, side.opposite) && !board.isSquareAttacked(sq, side)) {
+                            add(sq)
                         }
                     }
                 }
             }
+        }
+    }
 
-            val checkedKingSquare = remember(board) {
-                if (board.isInCheck(board.sideToMove)) board.findKing(board.sideToMove) else null
+    val a11ySummary = remember(board, lastMove, latestClassification, isArabic) {
+        if (isArabic) {
+            buildString {
+                append("رقعة الشطرنج التفاعلية، الدور على ${if (board.sideToMove == PieceColor.WHITE) "الأبيض" else "الأسود"}.")
+                if (lastMove != null) append(" آخر نقلة من ${lastMove.from.toAlgebraic()} إلى ${lastMove.to.toAlgebraic()}.")
+                if (latestClassification != null) append(" تصنيف النقلة: ${latestClassification.category.titleAr}.")
             }
+        } else {
+            buildString {
+                append("Interactive chessboard, ${board.sideToMove.name.lowercase()} to move.")
+                if (lastMove != null) append(" Last move ${lastMove.from.toAlgebraic()} to ${lastMove.to.toAlgebraic()}.")
+                if (latestClassification != null) append(" Move rated ${latestClassification.category.titleEn}.")
+            }
+        }
+    }
 
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(board, isFlipped, interactionEnabled) {
-                        if (!interactionEnabled) return@pointerInput
-                        detectTapGestures { tapOffset ->
-                            val tapped = screenOffsetToSquare(tapOffset, size.width.toFloat()) ?: return@detectTapGestures
-                            val currentSel = selectedSquare
-                            if (currentSel != null && currentSel != tapped) {
-                                val canMoveHere = legalMoves.any {
-                                    if (it.isCastling) it.from == currentSel && (it.to == tapped || it.castlingRookFrom == tapped)
-                                    else it.from == currentSel && it.to == tapped
-                                }
-                                if (canMoveHere) {
-                                    tryCommitFromTo(currentSel, tapped)
+    val outerFrameDp: Dp = (if (coordinateStyle == "OUTSIDE") (borderDp + 10f) else borderDp).coerceAtLeast(0f).dp
+
+    BoxWithConstraints(
+        modifier = modifier
+            .aspectRatio(1f)
+            .shadow(10.dp, RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(14.dp))
+            .background(frameColor)
+            .border(1.dp, RoyalGold.copy(alpha = 0.30f), RoundedCornerShape(14.dp))
+            .padding(outerFrameDp)
+            .semantics { contentDescription = a11ySummary }
+    ) {
+        val boardSizePx = with(LocalDensity.current) { maxWidth.toPx() }
+        val cellPx = boardSizePx / 8f
+        val boardCenter = Offset(boardSizePx * 0.5f, boardSizePx * 0.5f)
+        val rad = (flipDegrees * PI / 180.0).toFloat()
+        val cosA = cos(rad)
+        val sinA = sin(rad)
+
+        fun unflippedSquareTopLeft(sq: Square): Offset {
+            val col = sq.file
+            val row = 7 - sq.rank
+            return Offset(col * cellPx, row * cellPx)
+        }
+
+        fun unflippedSquareCenter(sq: Square): Offset {
+            val tl = unflippedSquareTopLeft(sq)
+            return Offset(tl.x + cellPx * 0.5f, tl.y + cellPx * 0.5f)
+        }
+
+        fun rotatedSquareCenter(sq: Square): Offset {
+            val u = unflippedSquareCenter(sq)
+            val dx = u.x - boardCenter.x
+            val dy = u.y - boardCenter.y
+            return Offset(
+                x = boardCenter.x + dx * cosA - dy * sinA,
+                y = boardCenter.y + dx * sinA + dy * cosA
+            )
+        }
+
+        fun rotatePointAroundBoard(pt: Offset): Offset {
+            val dx = pt.x - boardCenter.x
+            val dy = pt.y - boardCenter.y
+            return Offset(
+                x = boardCenter.x + dx * cosA - dy * sinA,
+                y = boardCenter.y + dx * sinA + dy * cosA
+            )
+        }
+
+        fun offsetToSquare(offset: Offset): Square? {
+            if (offset.x < 0f || offset.y < 0f || offset.x >= boardSizePx || offset.y >= boardSizePx) return null
+            val dx = offset.x - boardCenter.x
+            val dy = offset.y - boardCenter.y
+            val ux = boardCenter.x + dx * cosA + dy * sinA
+            val uy = boardCenter.y - dx * sinA + dy * cosA
+            val col = (ux / cellPx).toInt().coerceIn(0, 7)
+            val row = (uy / cellPx).toInt().coerceIn(0, 7)
+            return Square.of(col, 7 - row)
+        }
+
+        val density = LocalDensity.current
+        val minBadgePx = with(density) { 18.dp.toPx() }
+        val maxBadgePx = with(density) { 30.dp.toPx() }
+        val badgeDiameterPx = (cellPx * 0.36f).coerceIn(minBadgePx, maxBadgePx)
+
+        // Support badge display even when `lastMove` wasn't passed explicitly (e.g. reconstructed review ply!)
+        val effectiveBadgeMove: Move? = remember(lastMove, latestClassification) {
+            lastMove ?: latestClassification?.moveUci?.let { uci ->
+                if (uci.length >= 4) {
+                    val f = Square.fromAlgebraic(uci.substring(0, 2))
+                    val t = Square.fromAlgebraic(uci.substring(2, 4))
+                    if (f != null && t != null) Move(f, t) else null
+                } else null
+            }
+        }
+
+        val badgeScreenCenter: Offset? = if (latestClassification != null && effectiveBadgeMove != null) {
+            val targetSq = BoardBadgeAnchorCalculator.resolveBadgeTargetSquare(board, effectiveBadgeMove)
+            val fromCenter = rotatedSquareCenter(effectiveBadgeMove.from)
+            val toCenter = rotatedSquareCenter(targetSq)
+            val t = if (lastMove != null) moveAnimProgress.value else 1f
+            val livePieceCenter = Offset(
+                x = fromCenter.x + (toCenter.x - fromCenter.x) * t,
+                y = fromCenter.y + (toCenter.y - fromCenter.y) * t
+            )
+            val (bx, by) = BoardBadgeAnchorCalculator.computeAnchoredBadgeCenter(
+                squareCenterX = livePieceCenter.x,
+                squareCenterY = livePieceCenter.y,
+                cellPx = cellPx,
+                boardSizePx = boardSizePx,
+                badgeDiameterPx = badgeDiameterPx
+            )
+            Offset(bx, by)
+        } else null
+
+        fun dispatchOrPromptMove(from: Square, to: Square) {
+            val matching = legalMoves.filter {
+                it.from == from && (it.to == to || (it.isCastling && BoardBadgeAnchorCalculator.resolveBadgeTargetSquare(board, it) == to))
+            }
+            if (matching.isEmpty()) return
+            if (matching.size > 1 && matching.any { it.promotion != null }) {
+                pendingPromotionMoves = matching
+            } else {
+                selectedSquare = null
+                draggingFrom = null
+                onMoveSelected(matching.first())
+            }
+        }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(RoundedCornerShape(6.dp))
+                .pointerInput(board, isFlipped, effectiveInteractive, lockedPlayerColor, badgeScreenCenter, latestClassification) {
+                    detectTapGestures(
+                        onLongPress = { tapOffset ->
+                            if (onSquareSecondaryToggle != null) {
+                                offsetToSquare(tapOffset)?.let(onSquareSecondaryToggle)
+                            }
+                        },
+                        onTap = { tapOffset ->
+                            if (latestClassification != null && badgeScreenCenter != null && onClassificationBadgeTap != null) {
+                                val dist = hypot(tapOffset.x - badgeScreenCenter.x, tapOffset.y - badgeScreenCenter.y)
+                                if (dist <= badgeDiameterPx * 0.80f) {
+                                    onClassificationBadgeTap(latestClassification)
                                     return@detectTapGestures
                                 }
                             }
-                            val piece = board.pieceAt(tapped)
-                            selectedSquare = if (piece != null && piece.color == board.sideToMove) {
-                                if (selectedSquare == tapped) null else tapped
+
+                            if (!effectiveInteractive) return@detectTapGestures
+                            if (lockedPlayerColor != null && board.sideToMove != lockedPlayerColor) return@detectTapGestures
+
+                            val tapped = offsetToSquare(tapOffset) ?: return@detectTapGestures
+                            val currentSel = selectedSquare
+
+                            if (currentSel != null) {
+                                val canMoveHere = legalMoves.any {
+                                    it.from == currentSel &&
+                                        (it.to == tapped || (it.isCastling && BoardBadgeAnchorCalculator.resolveBadgeTargetSquare(board, it) == tapped))
+                                }
+                                if (canMoveHere) {
+                                    dispatchOrPromptMove(currentSel, tapped)
+                                    return@detectTapGestures
+                                }
+                            }
+
+                            val clickedPiece = board.pieceAt(tapped)
+                            selectedSquare = if (clickedPiece != null && clickedPiece.color == board.sideToMove) {
+                                if (currentSel == tapped) null else tapped
                             } else {
                                 null
                             }
                         }
-                    }
-                    .pointerInput(board, isFlipped, interactionEnabled) {
-                        if (!interactionEnabled) return@pointerInput
-                        detectDragGestures(
-                            onDragStart = { pos ->
-                                val sq = screenOffsetToSquare(pos, size.width.toFloat())
-                                val p = sq?.let { board.pieceAt(it) }
-                                if (sq != null && p != null && p.color == board.sideToMove) {
-                                    draggingSquare = sq
-                                    selectedSquare = sq
-                                    dragFingerPx = pos
-                                }
-                            },
-                            onDrag = { change, _ ->
-                                if (draggingSquare != null) {
-                                    change.consume()
-                                    dragFingerPx = change.position
-                                }
-                            },
-                            onDragEnd = {
-                                val origin = draggingSquare
-                                val target = screenOffsetToSquare(dragFingerPx, size.width.toFloat())
-                                draggingSquare = null
-                                if (origin != null && target != null && origin != target) {
-                                    tryCommitFromTo(origin, target)
-                                }
-                            },
-                            onDragCancel = {
-                                draggingSquare = null
+                    )
+                }
+                .pointerInput(board, isFlipped, effectiveInteractive, lockedPlayerColor) {
+                    if (!effectiveInteractive) return@pointerInput
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = { startOffset ->
+                            if (lockedPlayerColor != null && board.sideToMove != lockedPlayerColor) return@detectDragGesturesAfterLongPress
+                            val sq = offsetToSquare(startOffset) ?: return@detectDragGesturesAfterLongPress
+                            val p = board.pieceAt(sq)
+                            if (p != null && p.color == board.sideToMove) {
+                                draggingFrom = sq
+                                selectedSquare = sq
+                                dragCurrentOffset = startOffset
                             }
-                        )
-                    }
-            ) {
-                val cSize = size.width / 8f
-
-                // 1. Draw 64 Board Squares + Coordinates
+                        },
+                        onDrag = { change, _ ->
+                            if (draggingFrom != null) {
+                                change.consume()
+                                dragCurrentOffset = change.position
+                            }
+                        },
+                        onDragEnd = {
+                            val from = draggingFrom
+                            val to = offsetToSquare(dragCurrentOffset)
+                            draggingFrom = null
+                            if (from != null && to != null && from != to) {
+                                dispatchOrPromptMove(from, to)
+                            }
+                        },
+                        onDragCancel = {
+                            draggingFrom = null
+                        }
+                    )
+                }
+        ) {
+            // LAYER 1: Rotated Grid & Square Highlights
+            withTransform({
+                rotate(degrees = flipDegrees, pivot = boardCenter)
+            }) {
                 for (r in 0..7) {
                     for (f in 0..7) {
                         val sq = Square.of(f, r)
-                        val tl = squareTopLeft(sq, cSize)
-                        val baseCol = if (sq.isLightSquare) lightSqColor else darkSqColor
-                        drawRect(color = baseCol, topLeft = tl, size = Size(cSize, cSize))
+                        val tl = unflippedSquareTopLeft(sq)
+                        val sqColor = if (sq.isLightSquare) lightSqColor else darkSqColor
+                        drawRect(color = sqColor, topLeft = tl, size = Size(cellPx, cellPx))
 
-                        if (highlightLastMove && lastMove != null && (sq == lastMove.from || sq == lastMove.to)) {
-                            drawRect(color = lastMoveColor, topLeft = tl, size = Size(cSize, cSize))
-                        }
-
-                        if (activeOrigin == sq) {
-                            drawRect(color = Color(0x66D4AF37), topLeft = tl, size = Size(cSize, cSize))
-                        }
-
-                        if (sq in threatenedFriendlySquares) {
-                            drawRect(color = threatColor, topLeft = tl, size = Size(cSize, cSize))
-                        }
-
-                        if (checkedKingSquare == sq) {
+                        if (!lowEffectsMode && !sq.isLightSquare && boardTheme in setOf(
+                                BoardThemePreset.CLASSIC_WOOD, BoardThemePreset.DARK_WOOD,
+                                BoardThemePreset.MARBLE, BoardThemePreset.ROYAL, BoardThemePreset.PREMIUM_GOLD
+                            )
+                        ) {
                             drawRect(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(Color.Red.copy(alpha = pulseAlpha), Color.Transparent),
-                                    center = Offset(tl.x + cSize * 0.5f, tl.y + cSize * 0.5f),
-                                    radius = cSize * 0.65f
+                                brush = Brush.linearGradient(
+                                    colors = listOf(Color.White.copy(alpha = 0.04f), Color.Black.copy(alpha = 0.06f)),
+                                    start = tl,
+                                    end = Offset(tl.x + cellPx, tl.y + cellPx)
                                 ),
                                 topLeft = tl,
-                                size = Size(cSize, cSize)
+                                size = Size(cellPx, cellPx)
+                            )
+                        }
+
+                        val activeMoveHighlight = effectiveBadgeMove
+                        val lastTarget = activeMoveHighlight?.let { BoardBadgeAnchorCalculator.resolveBadgeTargetSquare(board, it) }
+                        if (highlightLastMove && activeMoveHighlight != null &&
+                            (sq == activeMoveHighlight.from || sq == lastTarget || sq == activeMoveHighlight.to)
+                        ) {
+                            drawRect(color = lastMoveHighlightColor, topLeft = tl, size = Size(cellPx, cellPx))
+                        }
+
+                        if (sq in userHighlightedSquares) {
+                            drawRect(color = Color(0x66F59E0B), topLeft = tl, size = Size(cellPx, cellPx))
+                        }
+
+                        if (sq == selectedSquare) {
+                            drawRect(color = RoyalGold.copy(alpha = 0.42f), topLeft = tl, size = Size(cellPx, cellPx))
+                            drawRect(
+                                color = RoyalGold.copy(alpha = 0.85f),
+                                topLeft = Offset(tl.x + 1.5f, tl.y + 1.5f),
+                                size = Size(cellPx - 3f, cellPx - 3f),
+                                style = Stroke(width = 2.5f)
+                            )
+                        }
+
+                        if (sq in threatSquares) {
+                            drawRect(color = Color(0x52EF4444), topLeft = tl, size = Size(cellPx, cellPx))
+                        }
+
+                        if (sq == checkedKingSquare) {
+                            drawRect(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        Color(0xFFEF4444).copy(alpha = checkPulseAlpha),
+                                        Color(0x99B91C1C).copy(alpha = checkPulseAlpha * 0.7f),
+                                        Color.Transparent
+                                    ),
+                                    center = Offset(tl.x + cellPx * 0.5f, tl.y + cellPx * 0.5f),
+                                    radius = cellPx * 0.72f
+                                ),
+                                topLeft = tl,
+                                size = Size(cellPx, cellPx)
                             )
                         }
                     }
                 }
 
-                // 2. Algebraic Coordinate Labels along edges
-                val coordStyle = TextStyle(
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.SansSerif
-                )
-                for (idx in 0..7) {
-                    val rankSq = Square.of(if (isFlipped) 7 else 0, idx)
-                    val rankTl = squareTopLeft(rankSq, cSize)
-                    val rankColor = if (rankSq.isLightSquare) darkSqColor else lightSqColor
-                    drawText(
-                        textMeasurer = textMeasurer,
-                        text = "${idx + 1}",
-                        style = coordStyle.copy(color = rankColor.copy(alpha = 0.85f)),
-                        topLeft = Offset(rankTl.x + cSize * 0.06f, rankTl.y + cSize * 0.04f)
-                    )
-
-                    val fileSq = Square.of(idx, if (isFlipped) 7 else 0)
-                    val fileTl = squareTopLeft(fileSq, cSize)
-                    val fileColor = if (fileSq.isLightSquare) darkSqColor else lightSqColor
-                    drawText(
-                        textMeasurer = textMeasurer,
-                        text = "${'a' + idx}",
-                        style = coordStyle.copy(color = fileColor.copy(alpha = 0.85f)),
-                        topLeft = Offset(fileTl.x + cSize * 0.78f, fileTl.y + cSize * 0.72f)
-                    )
-                }
-
-                // 3. Legal Move Dots & Capture Rings
-                if (showLegalMoves && destinationsForSelected.isNotEmpty()) {
-                    for (mv in destinationsForSelected) {
-                        val destSq = if (mv.isCastling && board.isChess960 && mv.castlingRookFrom != null) mv.to else mv.to
-                        val tl = squareTopLeft(destSq, cSize)
-                        val center = Offset(tl.x + cSize * 0.5f, tl.y + cSize * 0.5f)
-                        val isCap = board.pieceAt(destSq) != null || mv.isEnPassant
-                        if (isCap) {
+                if (showLegalMoves && selectedDestinations.isNotEmpty()) {
+                    val distinctDestSquares = selectedDestinations.map {
+                        if (it.isCastling) BoardBadgeAnchorCalculator.resolveBadgeTargetSquare(board, it) else it.to
+                    }.distinct()
+                    for (destSq in distinctDestSquares) {
+                        val tl = unflippedSquareTopLeft(destSq)
+                        val center = Offset(tl.x + cellPx * 0.5f, tl.y + cellPx * 0.5f)
+                        val isCapture = board.pieceAt(destSq) != null ||
+                            selectedDestinations.any { it.to == destSq && it.isEnPassant }
+                        if (isCapture) {
                             drawCircle(
-                                color = legalTargetColor,
-                                radius = cSize * 0.42f,
+                                color = Color(0xAA111827),
+                                radius = cellPx * 0.41f,
                                 center = center,
-                                style = Stroke(width = cSize * 0.08f)
+                                style = Stroke(width = cellPx * 0.085f)
                             )
                         } else {
                             drawCircle(
-                                color = legalTargetColor,
-                                radius = cSize * 0.15f,
+                                color = Color(0x66111827),
+                                radius = cellPx * 0.155f,
                                 center = center
                             )
                         }
                     }
                 }
+            }
 
-                // 4. Draw Pieces (with Blindfold support & smooth slide animation)
-                if (blindfoldMode != BlindfoldVisibility.FULL_BLINDFOLD) {
-                    val prog = animProgress.value
-                    for (i in 0..63) {
-                        val sq = Square(i)
-                        if (sq == draggingSquare) continue
-                        val p = board.pieceAt(sq) ?: continue
-                        if (blindfoldMode == BlindfoldVisibility.PAWNS_ONLY && p.type != PieceType.PAWN) continue
-
-                        val targetTl = squareTopLeft(sq, cSize)
-                        val drawTl = when {
-                            prog < 1f && lastMove != null && sq == lastMove.to -> {
-                                val startTl = squareTopLeft(lastMove.from, cSize)
-                                Offset(
-                                    x = startTl.x + (targetTl.x - startTl.x) * prog,
-                                    y = startTl.y + (targetTl.y - startTl.y) * prog
-                                )
-                            }
-                            prog < 1f && lastMove != null && lastMove.isCastling &&
-                                lastMove.castlingRookFrom != null && sq == lastMove.castlingRookTo -> {
-                                val rookStart = squareTopLeft(lastMove.castlingRookFrom!!, cSize)
-                                Offset(
-                                    x = rookStart.x + (targetTl.x - rookStart.x) * prog,
-                                    y = rookStart.y + (targetTl.y - rookStart.y) * prog
-                                )
-                            }
-                            else -> targetTl
-                        }
-
-                        drawChessPiece(
-                            piece = p,
-                            style = pieceSetStyle,
-                            topLeft = drawTl,
-                            cellSize = cSize,
-                            scaleFactor = pieceScale,
-                            whiteFillOverride = if (boardTheme == BoardThemePreset.CUSTOM_COLORS) customWhitePiece else null,
-                            blackFillOverride = if (boardTheme == BoardThemePreset.CUSTOM_COLORS) customBlackPiece else null,
-                            silhouetteOnly = (blindfoldMode == BlindfoldVisibility.SILHOUETTES_ONLY)
-                        )
-                    }
-
-                    // Active dragged piece floating smoothly under finger
-                    val dragSq = draggingSquare
-                    if (dragSq != null) {
-                        val dragPiece = board.pieceAt(dragSq)
-                        if (dragPiece != null) {
-                            drawChessPiece(
-                                piece = dragPiece,
-                                style = pieceSetStyle,
-                                topLeft = Offset(dragFingerPx.x - cSize * 0.5f, dragFingerPx.y - cSize * 0.65f),
-                                cellSize = cSize * 1.12f,
-                                scaleFactor = pieceScale,
-                                whiteFillOverride = if (boardTheme == BoardThemePreset.CUSTOM_COLORS) customWhitePiece else null,
-                                blackFillOverride = if (boardTheme == BoardThemePreset.CUSTOM_COLORS) customBlackPiece else null,
-                                silhouetteOnly = (blindfoldMode == BlindfoldVisibility.SILHOUETTES_ONLY)
-                            )
-                        }
-                    }
+            // LAYER 2: Upright Coordinates
+            if (coordinateStyle != "HIDDEN" && !isBoardMidFlip) {
+                val coordPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    textSize = cellPx * 0.195f
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                 }
-
-                // 5. Draw Engine / Coach Arrows
-                if (showArrows && arrows.isNotEmpty()) {
-                    for (arrow in arrows) {
-                        val startTl = squareTopLeft(arrow.from, cSize)
-                        val endTl = squareTopLeft(arrow.to, cSize)
-                        val p1 = Offset(startTl.x + cSize * 0.5f, startTl.y + cSize * 0.5f)
-                        val p2 = Offset(endTl.x + cSize * 0.5f, endTl.y + cSize * 0.5f)
-                        val angle = atan2(p2.y - p1.y, p2.x - p1.x)
-                        val headLen = cSize * 0.34f
-                        val shaftEnd = Offset(
-                            p2.x - headLen * 0.65f * cos(angle),
-                            p2.y - headLen * 0.65f * sin(angle)
-                        )
-                        drawLine(
-                            color = arrow.color,
-                            start = p1,
-                            end = shaftEnd,
-                            strokeWidth = cSize * 0.14f,
-                            cap = StrokeCap.Round
-                        )
-                        val headPath = Path().apply {
-                            moveTo(p2.x, p2.y)
-                            lineTo(
-                                p2.x - headLen * cos(angle - 0.55f),
-                                p2.y - headLen * sin(angle - 0.55f)
-                            )
-                            lineTo(
-                                p2.x - headLen * cos(angle + 0.55f),
-                                p2.y - headLen * sin(angle + 0.55f)
-                            )
-                            close()
-                        }
-                        drawPath(headPath, color = arrow.color)
+                val settledFlipped = flipDegrees >= 90f
+                for (i in 0..7) {
+                    val rankSq = Square.of(if (settledFlipped) 7 else 0, if (settledFlipped) i else 7 - i)
+                    val fileSq = Square.of(if (settledFlipped) 7 - i else i, if (settledFlipped) 7 else 0)
+                    coordPaint.color = if (coordinateStyle == "OUTSIDE") {
+                        RoyalGold.copy(alpha = 0.88f).toArgb()
+                    } else {
+                        (if (rankSq.isLightSquare) darkSqColor else lightSqColor).toArgb()
                     }
+                    drawContext.canvas.nativeCanvas.drawText(
+                        "${rankSq.rank + 1}",
+                        cellPx * 0.07f,
+                        i * cellPx + cellPx * 0.24f,
+                        coordPaint
+                    )
+                    if (coordinateStyle == "INSIDE") {
+                        coordPaint.color = (if (fileSq.isLightSquare) darkSqColor else lightSqColor).toArgb()
+                    }
+                    drawContext.canvas.nativeCanvas.drawText(
+                        "${'a' + fileSq.file}",
+                        i * cellPx + cellPx * 0.80f,
+                        7 * cellPx + cellPx * 0.93f,
+                        coordPaint
+                    )
                 }
             }
 
-            // 6. Floating Tappable Move Classification Badge on Destination Square!
-            if (latestClassification != null && lastMove != null && cellPx > 0f) {
-                val destTl = squareTopLeft(lastMove.to, cellPx)
-                val badgeSizeDp = 24.dp
-                val badgePx = with(density) { badgeSizeDp.toPx() }
-                val bx = (destTl.x + cellPx - badgePx * 0.88f).coerceIn(0f, boardPx - badgePx)
-                val by = (destTl.y - badgePx * 0.12f).coerceIn(0f, boardPx - badgePx)
-                val badgeColor = moveCategoryColor(latestClassification.category, colorBlindSafe)
+            // LAYER 3: Captured Dissolve + Upright Pieces
+            fun shouldDrawPiece(piece: Piece): Boolean = when (blindfoldMode) {
+                BlindfoldVisibility.VISIBLE, BlindfoldVisibility.SILHOUETTES_ONLY -> true
+                BlindfoldVisibility.OWN_PIECES_ONLY -> piece.color == (lockedPlayerColor ?: PieceColor.WHITE)
+                BlindfoldVisibility.FULL_BLINDFOLD -> false
+            }
 
-                Box(
-                    modifier = Modifier
-                        .offset { IntOffset(bx.roundToInt(), by.roundToInt()) }
-                        .scale(badgePop.value)
-                        .size(badgeSizeDp)
-                        .clip(CircleShape)
-                        .background(badgeColor)
-                        .border(1.5.dp, Color.White.copy(alpha = 0.9f), CircleShape)
-                        .clickable(enabled = onClassificationBadgeTap != null) {
-                            onClassificationBadgeTap?.invoke(latestClassification)
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = latestClassification.category.symbol,
-                        color = Color(0xFF0E1116),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.ExtraBold
+            fun renderUprightPieceAtCenter(piece: Piece, center: Offset, scaleMul: Float = 1f, alphaMul: Float = 1f) {
+                if (!shouldDrawPiece(piece) || alphaMul <= 0.02f) return
+                val effectiveSize = cellPx * scaleMul
+                val topLeft = Offset(center.x - effectiveSize * 0.5f, center.y - effectiveSize * 0.5f)
+                drawChessPiece(
+                    piece = piece,
+                    style = pieceSetStyle,
+                    topLeft = topLeft,
+                    cellSize = effectiveSize,
+                    scaleFactor = pieceScale,
+                    whiteFillOverride = customWhitePiece.copy(alpha = alphaMul),
+                    blackFillOverride = customBlackPiece.copy(alpha = alphaMul),
+                    silhouetteOnly = (blindfoldMode == BlindfoldVisibility.SILHOUETTES_ONLY)
+                )
+            }
+
+            val slideT = moveAnimProgress.value
+
+            if (capturedVisualSpec != null && slideT < 0.96f) {
+                val capCenter = rotatedSquareCenter(capturedVisualSpec.square)
+                val fadeAlpha = (1f - slideT * 1.15f).coerceIn(0f, 1f)
+                val shrinkScale = 1f - 0.38f * slideT
+                renderUprightPieceAtCenter(
+                    piece = capturedVisualSpec.piece,
+                    center = capCenter,
+                    scaleMul = shrinkScale,
+                    alphaMul = fadeAlpha
+                )
+            }
+
+            for (idx in 0..63) {
+                val sq = Square(idx)
+                if (sq == draggingFrom) continue
+                val p = board.pieceAt(sq) ?: continue
+
+                val drawCenter: Offset = when {
+                    castlingAnimSpec != null && slideT < 1f && sq == castlingAnimSpec.kingTo -> {
+                        val cFrom = rotatedSquareCenter(castlingAnimSpec.kingFrom)
+                        val cTo = rotatedSquareCenter(castlingAnimSpec.kingTo)
+                        Offset(cFrom.x + (cTo.x - cFrom.x) * slideT, cFrom.y + (cTo.y - cFrom.y) * slideT)
+                    }
+                    castlingAnimSpec != null && slideT < 1f && sq == castlingAnimSpec.rookTo -> {
+                        val cFrom = rotatedSquareCenter(castlingAnimSpec.rookFrom)
+                        val cTo = rotatedSquareCenter(castlingAnimSpec.rookTo)
+                        Offset(cFrom.x + (cTo.x - cFrom.x) * slideT, cFrom.y + (cTo.y - cFrom.y) * slideT)
+                    }
+                    castlingAnimSpec == null && lastMove != null && slideT < 1f && sq == lastMove.to -> {
+                        val cFrom = rotatedSquareCenter(lastMove.from)
+                        val cTo = rotatedSquareCenter(lastMove.to)
+                        Offset(cFrom.x + (cTo.x - cFrom.x) * slideT, cFrom.y + (cTo.y - cFrom.y) * slideT)
+                    }
+                    else -> rotatedSquareCenter(sq)
+                }
+
+                renderUprightPieceAtCenter(p, drawCenter)
+            }
+
+            if (showArrows) {
+                for (arrow in arrows) {
+                    val start = rotatePointAroundBoard(unflippedSquareCenter(arrow.from))
+                    val end = rotatePointAroundBoard(unflippedSquareCenter(arrow.to))
+                    val angle = atan2(end.y - start.y, end.x - start.x)
+                    val headLen = cellPx * 0.34f
+                    val shaftEnd = Offset(
+                        end.x - headLen * 0.65f * cos(angle),
+                        end.y - headLen * 0.65f * sin(angle)
+                    )
+                    drawLine(
+                        color = arrow.color,
+                        start = start,
+                        end = shaftEnd,
+                        strokeWidth = cellPx * 0.14f,
+                        cap = StrokeCap.Round
+                    )
+                    val headPath = Path().apply {
+                        moveTo(end.x, end.y)
+                        lineTo(
+                            end.x - headLen * cos(angle - 0.52f),
+                            end.y - headLen * sin(angle - 0.52f)
+                        )
+                        lineTo(
+                            end.x - headLen * cos(angle + 0.52f),
+                            end.y - headLen * sin(angle + 0.52f)
+                        )
+                        close()
+                    }
+                    drawPath(headPath, color = arrow.color)
+                }
+            }
+
+            val dragOrigin = draggingFrom
+            if (dragOrigin != null) {
+                val dragPiece = board.pieceAt(dragOrigin)
+                if (dragPiece != null) {
+                    val liftedCenter = Offset(dragCurrentOffset.x, dragCurrentOffset.y - cellPx * 0.36f)
+                    renderUprightPieceAtCenter(dragPiece, liftedCenter, scaleMul = 1.14f)
+                }
+            }
+
+            // LAYER 4: Precision-Anchored Move Classification Badge
+            if (latestClassification != null && badgeScreenCenter != null) {
+                val cat = latestClassification.category
+                val badgeColor = moveCategoryColor(cat, colorBlindSafe)
+                val scaledRadius = badgeDiameterPx * 0.5f * badgePopScale.value
+
+                if (!lowEffectsMode && cat in setOf(MoveCategory.BRILLIANT, MoveCategory.GREAT, MoveCategory.BLUNDER)) {
+                    drawCircle(
+                        color = badgeColor.copy(alpha = 0.32f),
+                        radius = scaledRadius * 1.32f,
+                        center = badgeScreenCenter
                     )
                 }
+
+                drawCircle(
+                    color = Color(0x88000000),
+                    radius = scaledRadius,
+                    center = Offset(badgeScreenCenter.x, badgeScreenCenter.y + 2f)
+                )
+
+                drawCircle(
+                    color = badgeColor,
+                    radius = scaledRadius,
+                    center = badgeScreenCenter
+                )
+
+                drawCircle(
+                    color = Color.White,
+                    radius = scaledRadius,
+                    center = badgeScreenCenter,
+                    style = Stroke(width = (scaledRadius * 0.16f).coerceAtLeast(1.8f))
+                )
+
+                val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = if (cat in setOf(MoveCategory.INACCURACY, MoveCategory.BOOK, MoveCategory.GOOD)) {
+                        android.graphics.Color.rgb(16, 20, 26)
+                    } else {
+                        android.graphics.Color.WHITE
+                    }
+                    textAlign = Paint.Align.CENTER
+                    textSize = scaledRadius * (if (cat.symbol.length >= 2) 0.95f else 1.10f)
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                }
+                val fm = badgePaint.fontMetrics
+                val baselineY = badgeScreenCenter.y - (fm.ascent + fm.descent) * 0.5f
+                drawContext.canvas.nativeCanvas.drawText(
+                    cat.symbol,
+                    badgeScreenCenter.x,
+                    baselineY,
+                    badgePaint
+                )
             }
         }
-    }
 
-    // 7. Pawn Promotion Chooser Dialog (Queen, Rook, Bishop, Knight)
-    val promoCandidates = pendingPromotionMoves
-    if (promoCandidates != null) {
-        Dialog(onDismissRequest = { pendingPromotionMoves = null }) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = androidx.compose.foundation.BorderStroke(1.dp, ShahmatPalette.RoyalGold)
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+        // LAYER 5: Smooth Animated Promotion Selector
+        val promoMoves = pendingPromotionMoves
+        AnimatedVisibility(
+            visible = promoMoves != null,
+            modifier = Modifier.align(Alignment.Center),
+            enter = fadeIn(tween(150)) + scaleIn(tween(170), initialScale = 0.88f),
+            exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.92f)
+        ) {
+            if (promoMoves != null) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
+                    tonalElevation = 12.dp,
+                    shadowElevation = 16.dp,
+                    border = BorderStroke(1.5.dp, RoyalGold)
                 ) {
-                    Text(
-                        text = if (isArabic) "اختر قطعة الترقية" else "Choose Promotion Piece",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Row(
-                        modifier = Modifier.padding(top = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        for (pt in listOf(PieceType.QUEEN, PieceType.ROOK, PieceType.BISHOP, PieceType.KNIGHT)) {
-                            val chosen = promoCandidates.firstOrNull { it.promotion == pt } ?: continue
-                            Surface(
-                                modifier = Modifier
-                                    .size(58.dp)
-                                    .clickable {
-                                        pendingPromotionMoves = null
-                                        selectedSquare = null
-                                        onMoveSelected(chosen)
-                                    },
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant
-                            ) {
-                                Canvas(modifier = Modifier.fillMaxSize()) {
-                                    drawChessPiece(
-                                        piece = Piece(board.sideToMove, pt),
-                                        style = pieceSetStyle,
-                                        topLeft = Offset.Zero,
-                                        cellSize = size.minDimension,
-                                        scaleFactor = 0.85f
-                                    )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val order = listOf(PieceType.QUEEN, PieceType.ROOK, PieceType.BISHOP, PieceType.KNIGHT)
+                            for (pt in order) {
+                                val chosenMove = promoMoves.firstOrNull { it.promotion == pt } ?: continue
+                                Surface(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            pendingPromotionMoves = null
+                                            selectedSquare = null
+                                            onMoveSelected(chosenMove)
+                                        },
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, RoyalGold.copy(alpha = 0.45f))
+                                ) {
+                                    Canvas(modifier = Modifier.fillMaxSize().padding(4.dp)) {
+                                        drawChessPiece(
+                                            piece = Piece(board.sideToMove, pt),
+                                            style = pieceSetStyle,
+                                            topLeft = Offset.Zero,
+                                            cellSize = size.minDimension,
+                                            scaleFactor = 0.90f,
+                                            whiteFillOverride = customWhitePiece,
+                                            blackFillOverride = customBlackPiece
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -591,54 +879,78 @@ fun InteractiveChessboard(
     }
 }
 
-fun moveCategoryColor(cat: MoveCategory, colorBlindSafe: Boolean): Color {
-    if (!colorBlindSafe) return Color(cat.hexColor)
-    return when (cat) {
-        MoveCategory.BRILLIANT, MoveCategory.GREAT -> Color(0xFF56B4E9)
-        MoveCategory.BEST, MoveCategory.EXCELLENT, MoveCategory.GOOD -> Color(0xFF009E73)
-        MoveCategory.BOOK, MoveCategory.FORCED -> Color(0xFFF0E442)
-        MoveCategory.INACCURACY -> Color(0xFFE69F00)
-        MoveCategory.MISTAKE, MoveCategory.MISS, MoveCategory.BLUNDER -> Color(0xFFD55E00)
-    }
-}
+private data class CastlingVisualSpec(
+    val kingFrom: Square,
+    val kingTo: Square,
+    val rookFrom: Square,
+    val rookTo: Square
+)
 
-/**
- * Live Vertical Evaluation Bar next to the Chessboard.
- */
+private data class CapturedVisualSpec(
+    val piece: Piece,
+    val square: Square
+)
+
 @Composable
 fun VerticalEvalBar(
     evalWhitePerspective: EvalScore,
-    isFlipped: Boolean,
+    isFlipped: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val whiteFraction = evalWhitePerspective.winProbability().toFloat().coerceIn(0.04f, 0.96f)
-    val topIsBlack = !isFlipped
+    val targetWhiteFraction = remember(evalWhitePerspective) {
+        evalWhitePerspective.winProbability().toFloat().coerceIn(0.04f, 0.96f)
+    }
+    val animatedWhiteFraction by animateFloatAsState(
+        targetValue = targetWhiteFraction,
+        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+        label = "evalBarAnim"
+    )
 
-    Column(
+    Box(
         modifier = modifier
-            .width(16.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .border(0.8.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(4.dp))
+            .width(24.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF181C24))
+            .border(1.dp, RoyalGold.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
     ) {
-        val topWeight = if (topIsBlack) (1f - whiteFraction) else whiteFraction
-        val bottomWeight = (1f - topWeight).coerceAtLeast(0.04f)
+        val whiteOnBottom = !isFlipped
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(topWeight.coerceAtLeast(0.04f))
-                .background(if (topIsBlack) Color(0xFF20252E) else Color(0xFFF3EFE6))
+                .fillMaxHeight(animatedWhiteFraction)
+                .align(if (whiteOnBottom) Alignment.BottomCenter else Alignment.TopCenter)
+                .background(Color(0xFFF3EFE6))
         )
-        Box(
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawRoundRect(
+                color = RoyalGold.copy(alpha = 0.55f),
+                topLeft = Offset(0f, size.height * 0.5f - 1f),
+                size = Size(size.width, 2f),
+                cornerRadius = CornerRadius(1f, 1f)
+            )
+        }
+        val evalText = evalWhitePerspective.formattedString().removePrefix("+")
+        val whiteAhead = (evalWhitePerspective.mateInMoves ?: evalWhitePerspective.centipawns ?: 0) >= 0
+        Text(
+            text = evalText,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (whiteAhead) Color(0xFF181C24) else Color(0xFFF3EFE6),
             modifier = Modifier
-                .fillMaxWidth()
-                .weight(bottomWeight)
-                .background(if (topIsBlack) Color(0xFFF3EFE6) else Color(0xFF20252E))
+                .align(
+                    if ((whiteAhead && whiteOnBottom) || (!whiteAhead && !whiteOnBottom)) {
+                        Alignment.BottomCenter
+                    } else {
+                        Alignment.TopCenter
+                    }
+                )
+                .padding(vertical = 4.dp)
         )
     }
 }
 
 /**
- * Interactive Post-Game Evaluation Graph (tap any point to jump directly to that move!).
+ * Interactive Evaluation Curve for Post-Game Review (Tap any point to jump to that ply!).
  */
 @Composable
 fun InteractiveEvalGraph(
@@ -647,73 +959,109 @@ fun InteractiveEvalGraph(
     onSelectPly: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
+    if (evalPawnsByPly.isEmpty()) return
+    Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(120.dp),
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-    ) {
-        Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(evalPawnsByPly) {
-                    detectTapGestures { offset ->
-                        if (evalPawnsByPly.size <= 1) return@detectTapGestures
-                        val ratio = (offset.x / size.width.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-                        val idx = (ratio * (evalPawnsByPly.size - 1)).roundToInt()
-                        onSelectPly(idx)
-                    }
+            .height(104.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF121720))
+            .border(1.dp, RoyalGold.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
+            .pointerInput(evalPawnsByPly) {
+                detectTapGestures { offset ->
+                    val ratio = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val idx = (ratio * (evalPawnsByPly.size - 1)).roundToInt()
+                    onSelectPly(idx)
                 }
-        ) {
-            val w = size.width
-            val h = size.height
-            val midY = h * 0.5f
-
-            // Midline (0.00 equality)
-            drawLine(
-                color = Color(0x559AA3B2),
-                start = Offset(0f, midY),
-                end = Offset(w, midY),
-                strokeWidth = 1.5f
-            )
-
-            if (evalPawnsByPly.size >= 2) {
-                val stepX = w / (evalPawnsByPly.size - 1).toFloat()
-                val fillPath = Path().apply {
-                    moveTo(0f, midY)
-                    evalPawnsByPly.forEachIndexed { idx, pawns ->
-                        val x = idx * stepX
-                        val norm = (pawns / 8f).coerceIn(-1f, 1f)
-                        val y = midY - norm * (h * 0.44f)
-                        lineTo(x, y)
-                    }
-                    lineTo(w, midY)
-                    close()
-                }
-                drawPath(fillPath, color = Color(0x44D4AF37))
-
-                val linePath = Path()
-                evalPawnsByPly.forEachIndexed { idx, pawns ->
-                    val x = idx * stepX
-                    val norm = (pawns / 8f).coerceIn(-1f, 1f)
-                    val y = midY - norm * (h * 0.44f)
-                    if (idx == 0) linePath.moveTo(x, y) else linePath.lineTo(x, y)
-                }
-                drawPath(linePath, color = Color(0xFFD4AF37), style = Stroke(width = 2.6f))
-
-                val selIdx = selectedPly.coerceIn(0, evalPawnsByPly.lastIndex)
-                val sx = selIdx * stepX
-                val sy = midY - (evalPawnsByPly[selIdx] / 8f).coerceIn(-1f, 1f) * (h * 0.44f)
-                drawLine(
-                    color = Color(0xAAFFFFFF),
-                    start = Offset(sx, 0f),
-                    end = Offset(sx, h),
-                    strokeWidth = 1.5f
-                )
-                drawCircle(color = Color(0xFFD4AF37), radius = 6f, center = Offset(sx, sy))
             }
+            .padding(vertical = 8.dp, horizontal = 6.dp)
+    ) {
+        val midY = size.height * 0.5f
+        drawLine(
+            color = Color.White.copy(alpha = 0.16f),
+            start = Offset(0f, midY),
+            end = Offset(size.width, midY),
+            strokeWidth = 1.2f
+        )
+
+        val n = evalPawnsByPly.size
+        val stepX = size.width / (n - 1).coerceAtLeast(1)
+        val linePath = Path()
+        val fillPath = Path().apply { moveTo(0f, midY) }
+
+        evalPawnsByPly.forEachIndexed { idx, pawns ->
+            val clamped = pawns.coerceIn(-8f, 8f)
+            val x = idx * stepX
+            val y = midY - (clamped / 8f) * (size.height * 0.44f)
+            if (idx == 0) linePath.moveTo(x, y) else linePath.lineTo(x, y)
+            fillPath.lineTo(x, y)
+        }
+        fillPath.lineTo((n - 1).coerceAtLeast(0) * stepX, midY)
+        fillPath.close()
+
+        drawPath(fillPath, color = RoyalGold.copy(alpha = 0.18f))
+        drawPath(linePath, color = RoyalGold, style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round))
+
+        val selIdx = selectedPly.coerceIn(0, evalPawnsByPly.lastIndex)
+        val selX = selIdx * stepX
+        val selY = midY - (evalPawnsByPly[selIdx].coerceIn(-8f, 8f) / 8f) * (size.height * 0.44f)
+        drawLine(
+            color = CyanBrilliant.copy(alpha = 0.65f),
+            start = Offset(selX, 0f),
+            end = Offset(selX, size.height),
+            strokeWidth = 1.5f
+        )
+        drawCircle(color = CyanBrilliant, radius = 4.5.dp.toPx(), center = Offset(selX, selY))
+    }
+}
+
+/**
+ * Interactive Per-Move Time Spent Bar Chart for Post-Game Review (Part 9).
+ */
+@Composable
+fun InteractiveMoveTimeChart(
+    moveTimesMs: List<Long>,
+    selectedPly: Int,
+    onSelectPly: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (moveTimesMs.isEmpty()) return
+    val maxMs = (moveTimesMs.maxOrNull() ?: 1000L).coerceAtLeast(1000L).toFloat()
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(78.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF121720))
+            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+            .pointerInput(moveTimesMs) {
+                detectTapGestures { offset ->
+                    val idx = ((offset.x / size.width.coerceAtLeast(1)) * moveTimesMs.size)
+                        .toInt()
+                        .coerceIn(0, moveTimesMs.lastIndex)
+                    onSelectPly(idx)
+                }
+            }
+            .padding(horizontal = 6.dp, vertical = 6.dp)
+    ) {
+        val count = moveTimesMs.size
+        val barSlot = size.width / count.coerceAtLeast(1)
+        val barW = (barSlot * 0.72f).coerceAtLeast(2f)
+
+        moveTimesMs.forEachIndexed { idx, ms ->
+            val h = ((ms / maxMs).coerceIn(0.06f, 1f)) * size.height
+            val isWhite = idx % 2 == 0
+            val barColor = when {
+                idx == selectedPly -> CyanBrilliant
+                isWhite -> Color(0xFFE5DFD2)
+                else -> RoyalGoldMuted
+            }
+            drawRoundRect(
+                color = barColor,
+                topLeft = Offset(idx * barSlot + (barSlot - barW) * 0.5f, size.height - h),
+                size = Size(barW, h),
+                cornerRadius = CornerRadius(2f, 2f)
+            )
         }
     }
 }

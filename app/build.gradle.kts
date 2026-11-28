@@ -5,6 +5,17 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val releaseKeystorePath: String? = System.getenv("SHAHMAT_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val releaseKeystorePass: String? = System.getenv("SHAHMAT_KEYSTORE_PASS")?.takeIf { it.isNotBlank() }
+val releaseKeyAlias: String? = System.getenv("SHAHMAT_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val releaseKeyPass: String? = System.getenv("SHAHMAT_KEY_PASS")?.takeIf { it.isNotBlank() }
+val hasValidReleaseSigningSecrets: Boolean =
+    releaseKeystorePath != null &&
+        releaseKeystorePass != null &&
+        releaseKeyAlias != null &&
+        releaseKeyPass != null &&
+        file(releaseKeystorePath).exists()
+
 android {
     namespace = "com.shahmat.chess"
     compileSdk = 35
@@ -14,8 +25,8 @@ android {
         applicationId = "com.shahmat.chess"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0-offline"
+        versionCode = 2
+        versionName = "2.0.0-offline"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -27,11 +38,13 @@ android {
     }
 
     signingConfigs {
-        create("release") {
-            storeFile = rootProject.file("keystore/shahmat-release.jks")
-            storePassword = System.getenv("SHAHMAT_KEYSTORE_PASS") ?: "shahmat2026"
-            keyAlias = System.getenv("SHAHMAT_KEY_ALIAS") ?: "shahmat_key"
-            keyPassword = System.getenv("SHAHMAT_KEY_PASS") ?: "shahmat2026"
+        if (hasValidReleaseSigningSecrets) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePass
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPass
+            }
         }
     }
 
@@ -43,7 +56,9 @@ android {
         release {
             isMinifyEnabled = false
             isShrinkResources = false
-            signingConfig = signingConfigs.getByName("release")
+            if (hasValidReleaseSigningSecrets) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -52,7 +67,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("nnue", "gguf", "wav")
+        noCompress += listOf("nnue", "gguf", "wav", "rtbw", "rtbz")
     }
 
     buildFeatures {
@@ -75,6 +90,19 @@ android {
         jniLibs {
             useLegacyPackaging = false
         }
+    }
+}
+
+// Fail safely if a signed release build is explicitly requested without secure environment secrets
+gradle.taskGraph.whenReady {
+    val wantsReleasePackage = allTasks.any {
+        it.path == ":app:packageRelease" || it.path == ":app:bundleRelease"
+    }
+    if (wantsReleasePackage && !hasValidReleaseSigningSecrets) {
+        throw GradleException(
+            "Refusing to package unsigned/insecure Release build: set SHAHMAT_KEYSTORE_PATH, " +
+                "SHAHMAT_KEYSTORE_PASS, SHAHMAT_KEY_ALIAS, and SHAHMAT_KEY_PASS environment variables."
+        )
     }
 }
 
@@ -109,6 +137,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
 
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     debugImplementation(libs.androidx.ui.tooling)

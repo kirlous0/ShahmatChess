@@ -359,12 +359,14 @@ class HybridChessCoach(
             MoveCategory.EXCELLENT, MoveCategory.GOOD, MoveCategory.BOOK, MoveCategory.FORCED
         )
         val evalAfterStr = classified.evalAfterWhite.formattedString()
+        val detailNoteEn = buildPositionSpecificDetail(insights, isArabic = false)
+        val detailNoteAr = buildPositionSpecificDetail(insights, isArabic = true)
 
         return when (level) {
             CoachExplanationLevel.BEGINNER -> {
                 if (isPositive) {
-                    "Well played! ${classified.moveSan} supports ${primaryConcept.titleEn.lowercase()} and keeps your pieces safe." to
-                        "ممتاز! النقلة ${classified.moveSan} تدعم «${primaryConcept.titleAr}» وتحافظ على سلامة وتناغم قطعك."
+                    "Well played! ${classified.moveSan} supports ${primaryConcept.titleEn.lowercase()} and keeps your pieces coordinated. $detailNoteEn".trim() to
+                        "ممتاز! النقلة ${classified.moveSan} تدعم «${primaryConcept.titleAr}» وتحافظ على سلامة وتناغم قطعك. $detailNoteAr".trim()
                 } else {
                     val hangMsgEn = if (insights.hangingFriendlySquares.isNotEmpty()) {
                         "Watch out—you left ${insights.hangingFriendlySquares.first().toAlgebraic()} undefended! "
@@ -372,34 +374,53 @@ class HybridChessCoach(
                     val hangMsgAr = if (insights.hangingFriendlySquares.isNotEmpty()) {
                         "انتبه، لقد تركت المربع ${insights.hangingFriendlySquares.first().toAlgebraic()} دون حماية! "
                     } else ""
-                    "${hangMsgEn}Playing ${classified.bestMoveSan ?: "a safer developing move"} was better here." to
-                        "${hangMsgAr}كان من الأفضل لعب ${classified.bestMoveSan ?: "نقلة آمنة"} لحماية موقفك."
+                    "${hangMsgEn}Playing ${classified.bestMoveSan ?: "a safer developing move"} was stronger here.".trim() to
+                        "${hangMsgAr}كان من الأفضل لعب ${classified.bestMoveSan ?: "نقلة آمنة"} لحماية موقفك.".trim()
                 }
             }
             CoachExplanationLevel.INTERMEDIATE -> {
-                val en = "${classified.reasonEn} Key theme: ${primaryConcept.titleEn} — ${primaryConcept.principleEn}"
-                val ar = "${classified.reasonAr} الفكرة المحورية هنا هي «${primaryConcept.titleAr}»: ${primaryConcept.principleAr}"
+                val en = "${classified.reasonEn} Key theme: ${primaryConcept.titleEn} — ${primaryConcept.principleEn} $detailNoteEn".trim()
+                val ar = "${classified.reasonAr} الفكرة المحورية هنا هي «${primaryConcept.titleAr}»: ${primaryConcept.principleAr} $detailNoteAr".trim()
                 en to ar
             }
             CoachExplanationLevel.ADVANCED -> {
                 val oppLine = oppReplyPvSans.take(3).joinToString(" ")
-                val en = "${classified.reasonEn} Evaluation shifts to $evalAfterStr. Concept: ${primaryConcept.titleEn}. " +
+                val en = "${classified.reasonEn} Evaluation shifts to $evalAfterStr. Concept: ${primaryConcept.titleEn}. $detailNoteEn " +
                     if (oppLine.isNotEmpty()) "Opponent can respond with $oppLine." else ""
-                val ar = "${classified.reasonAr} أصبح تقييم الموقف $evalAfterStr وفق مبدأ «${primaryConcept.titleAr}». " +
+                val ar = "${classified.reasonAr} أصبح تقييم الموقف $evalAfterStr وفق مبدأ «${primaryConcept.titleAr}». $detailNoteAr " +
                     if (oppLine.isNotEmpty()) "يمكن للخصم الآن الرد عبر السلسلة: $oppLine." else ""
-                en to ar
+                en.trim() to ar.trim()
             }
             CoachExplanationLevel.EXPERT -> {
                 val bestLine = pvSans.take(5).joinToString(" ")
                 val oppLine = oppReplyPvSans.take(5).joinToString(" ")
                 val wpPct = String.format("%.1f%%", classified.winProbLoss * 100.0)
-                val en = "[Focus: $neuralFocusName | ΔWP: -$wpPct | Eval: $evalAfterStr] ${classified.reasonEn} " +
+                val en = "[Heuristic Focus: $neuralFocusName | ΔWP: -$wpPct | Eval: $evalAfterStr] ${classified.reasonEn} $detailNoteEn " +
                     "Principal variation: $bestLine. Counter-variation after ${classified.moveSan}: $oppLine."
-                val ar = "[تركيز التحليل: ${primaryConcept.titleAr} | فرق احتمالية الفوز: -$wpPct | التقييم: $evalAfterStr] " +
-                    "${classified.reasonAr} الخط الرئيسي الأفضل: ($bestLine)، والرد التكتيكي بعد نقلتك: ($oppLine)."
-                en to ar
+                val ar = "[تركيز التحليل الاستدلالي: ${primaryConcept.titleAr} | فرق احتمالية الفوز: -$wpPct | التقييم: $evalAfterStr] " +
+                    "${classified.reasonAr} $detailNoteAr الخط الرئيسي الأفضل: ($bestLine)، والرد التكتيكي بعد نقلتك: ($oppLine)."
+                en.trim() to ar.trim()
             }
         }
+    }
+
+    private fun buildPositionSpecificDetail(insights: BoardConceptInsights, isArabic: Boolean): String {
+        if (insights.overloadedEnemySquares.isNotEmpty()) {
+            val sq = insights.overloadedEnemySquares.first().toAlgebraic()
+            return if (isArabic) "توجد قطعة معادية مثقلة بالمهام الدفاعية في المربع $sq."
+            else "Notice the overloaded enemy defender on $sq."
+        }
+        if (insights.passedPawnSquares.isNotEmpty()) {
+            val sq = insights.passedPawnSquares.first().toAlgebraic()
+            return if (isArabic) "البيدق السالك في $sq يمنحك ورقة رابحة بعيدة المدى."
+            else "Your passed pawn on $sq creates a lasting promotion asset."
+        }
+        if (insights.hangingEnemySquares.isNotEmpty()) {
+            val sq = insights.hangingEnemySquares.first().toAlgebraic()
+            return if (isArabic) "قطعة الخصم في $sq غير محمية حاليًا."
+            else "Opponent's piece on $sq is currently loose."
+        }
+        return ""
     }
 
     private fun buildGroundedLlmPrompt(
