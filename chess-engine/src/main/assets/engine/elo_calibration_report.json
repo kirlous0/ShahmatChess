@@ -1,0 +1,64 @@
+{
+  "engine": "Stockfish 17 NNUE (nn-37f18f62d772.nnue)",
+  "methodology": "Paired color-swapped gauntlet across 8 ECO openings (16 games per adjacent tier, 112 total benchmark games) anchored to Stockfish UCI_Elo=1400.",
+  "durationSeconds": 60.69,
+  "totalGamesPlayed": 112,
+  "tiers": [
+    {
+      "targetElo": 250,
+      "verifiedElo": 426,
+      "ci95": 192,
+      "ratingType": "VERIFIED_BENCHMARK",
+      "matchup": "vs Bot-600: +5 =3 -8 (40.6%)"
+    },
+    {
+      "targetElo": 600,
+      "verifiedElo": 488,
+      "ci95": 273,
+      "ratingType": "VERIFIED_BENCHMARK",
+      "matchup": "vs Bot-1000: +1 =2 -13 (12.5%)"
+    },
+    {
+      "targetElo": 1000,
+      "verifiedElo": 793,
+      "ci95": 158,
+      "ratingType": "VERIFIED_BENCHMARK",
+      "matchup": "vs Bot-1400: +0 =0 -16 (0.0%)"
+    },
+    {
+      "targetElo": 1400,
+      "verifiedElo": 1400,
+      "ci95": 45,
+      "ratingType": "VERIFIED_BENCHMARK",
+      "matchup": "Stockfish 17 UCI_LimitStrength Reference Anchor (1400)"
+    },
+    {
+      "targetElo": 1800,
+      "verifiedElo": 1668,
+      "ci95": 289,
+      "ratingType": "VERIFIED_BENCHMARK",
+      "matchup": "vs Bot-1400: +13 =1 -2 (84.4%)"
+    },
+    {
+      "targetElo": 2200,
+      "verifiedElo": 1973,
+      "ci95": 273,
+      "ratingType": "VERIFIED_BENCHMARK",
+      "matchup": "vs Bot-1800: +13 =2 -1 (87.5%)"
+    },
+    {
+      "targetElo": 2600,
+      "verifiedElo": 2379,
+      "ci95": 232,
+      "ratingType": "VERIFIED_BENCHMARK",
+      "matchup": "vs Bot-2200: +15 =0 -1 (93.8%)"
+    },
+    {
+      "targetElo": 3000,
+      "verifiedElo": 2729,
+      "ci95": 254,
+      "ratingType": "VERIFIED_BENCHMARK",
+      "matchup": "vs Bot-2600: +14 =1 -1 (90.6%)"
+    }
+  ]
+}

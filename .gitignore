@@ -1,0 +1,17 @@
+# Gradle & Android build outputs
+.gradle/
+**/build/
+**/.cxx/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+
+# Signing keystores (kept local only — never pushed to public remote)
+keystore/
+*.jks
+*.keystore
+
+# Built APK binaries (uploaded via GitHub Releases v1.0.0 instead of git blob history)
+releases/*.apk

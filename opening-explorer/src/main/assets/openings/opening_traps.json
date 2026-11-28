@@ -1,0 +1,62 @@
+[
+  {
+    "id": "trap_legal",
+    "eco": "C41",
+    "nameEn": "Légal's Mate Trap",
+    "nameAr": "فخ مات ليغال الشهير",
+    "pgn": "1. e4 e5 2. Nf3 d6 3. Bc4 Bg4 4. Nc3 g6 5. Nxe5 Bxd1 6. Bxf7+ Ke7 7. Nd5#",
+    "fenAfterSetup": "rn1qkbnr/ppp2p1p/3p2p1/4N3/2B1P1b1/2N5/PPPP1PPP/R1BQK2R b KQkq - 0 5",
+    "lessonEn": "Never greedily capture a pinned Queen on d1 when Bxf7+ and Nd5# weave a mating net around an uncastled king.",
+    "lessonAr": "لا تلتقط الوزير المربوط في d1 بطمع عندما يشكل الفيل والحصان شبكة كش مات قاتلة عبر Bxf7+ ثم Nd5#."
+  },
+  {
+    "id": "trap_noah_ark",
+    "eco": "C66",
+    "nameEn": "Noah's Ark Trap (Ruy Lopez)",
+    "nameAr": "فخ سفينة نوح في الإسباني",
+    "pgn": "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 d6 5. d4 b5 6. Bb3 Nxd4 7. Nxd4 exd4 8. Qxd4 c5 9. Qd5 Be6 10. Qc6+ Bd7 11. Qd5 c4",
+    "fenAfterSetup": "r2qkbnr/3b1ppp/p2p4/1p1Q4/2p1P3/1B6/PPP2PPP/RNB1K2R w KQkq - 0 12",
+    "lessonEn": "Recapturing on d4 with the Queen allows ...c5 and ...c4 trapping White's prized Ruy Lopez bishop on b3.",
+    "lessonAr": "استرجاع البيدق في d4 بالوزير يمنح الأسود دفع ...c5 ثم ...c4 لحبس الفيل الإسباني تمامًا في b3."
+  },
+  {
+    "id": "trap_fried_liver",
+    "eco": "C57",
+    "nameEn": "Fried Liver Attack (Fegatello)",
+    "nameAr": "هجوم الكبد المقلي على f7",
+    "pgn": "1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Ng5 d5 5. exd5 Nxd5 6. Nxf7 Kxf7 7. Qf3+ Ke6 8. Nc3",
+    "fenAfterSetup": "r1bq1b1r/ppp3pp/2n1k3/3np3/2B5/2N2Q2/PPPP1PPP/R1B1K2R b KQ - 3 8",
+    "lessonEn": "Instead of 5...Nxd5?! allowing Nxf7! dragging the King to e6, Black should play 5...Na5! (Polerio Defense).",
+    "lessonAr": "بدلًا من 5...Nxd5 التي تسمح بتضحية Nxf7 واستدراج الملك لوسط الرقعة، الأفضل للأسود لعب 5...Na5."
+  },
+  {
+    "id": "trap_elephant",
+    "eco": "D52",
+    "nameEn": "Queen's Gambit Elephant Trap",
+    "nameAr": "فخ الفيل في مناورة الوزير",
+    "pgn": "1. d4 d5 2. c4 e6 3. Nc3 Nf6 4. Bg5 Nbd7 5. cxd5 exd5 6. Nxd5 Nxd5 7. Bxd8 Bb4+ 8. Qd2 Kxd8",
+    "fenAfterSetup": "r1bk3r/pppn1ppp/8/3n4/1b1P4/8/PP1QPPPP/R3KBNR w KQ - 0 9",
+    "lessonEn": "The d5 pawn is poisoned! 6...Nxd5! sacrifices the Queen temporarily to win a full piece via 7...Bb4+!",
+    "lessonAr": "بيدق d5 مسموم! النقلة 6...Nxd5 تضحي بالوزير مؤقتًا لاستعادته مع قطعة كاملة عبر الكش القاتل 7...Bb4+."
+  },
+  {
+    "id": "trap_lasker",
+    "eco": "D08",
+    "nameEn": "Lasker Trap (Albin Countergambit)",
+    "nameAr": "فخ لاسكر (ترقية الحصان المدهشة)",
+    "pgn": "1. d4 d5 2. c4 e5 3. dxe5 d4 4. e3 Bb4+ 5. Bd2 dxe3 6. Bxb4 exf2+ 7. Ke2 fxg1=N+!",
+    "fenAfterSetup": "rnbqk1nr/ppp2ppp/8/4P3/1BP5/8/PP2K1PP/RN1Q1Bn1 w kq - 0 8",
+    "lessonEn": "Underpromotion 7...fxg1=N+! checks White's King and wins the Queen after Rxg1 Bg4+.",
+    "lessonAr": "الترقية الذكية إلى حصان 7...fxg1=N+ تعطي كشًا للملك وتفتح الطريق لكسب الوزير عبر Bg4+."
+  },
+  {
+    "id": "trap_mortimer",
+    "eco": "C65",
+    "nameEn": "Mortimer Trap (Berlin Ruy Lopez)",
+    "nameAr": "فخ مورتيمر في دفاع برلين",
+    "pgn": "1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6 4. d3 Ne7 5. Nxe5 c6 6. Bc4 Qa5+",
+    "fenAfterSetup": "r1b1kb1r/pp1pnppp/2p2n2/q3N3/2B1P3/3P4/PPP2PPP/RNBQK2R w KQkq - 1 7",
+    "lessonEn": "5...c6! followed by 6...Qa5+ forks the King on e1 and the greedy Knight on e5.",
+    "lessonAr": "النقلة الهادئة 5...c6 متبوعة بشوكة الوزير 6...Qa5+ تكسب الحصان المتسرع في e5 فورًا."
+  }
+]

@@ -1,0 +1,4 @@
+-keep class com.shahmat.chess.engine.NativeStockfishBridge { *; }
+-keep class com.shahmat.chess.localai.NativeLocalAiBridge { *; }
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-dontwarn kotlinx.serialization.**
